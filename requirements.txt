@@ -1,0 +1,8 @@
+# Runtime
+pandas
+openpyxl
+pywin32
+Pillow
+
+# Build only (build_exe.py)
+pyinstaller

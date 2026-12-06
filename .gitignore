@@ -6,3 +6,4 @@ src/build/
 src/dist/
 src/RDA_Polizas_DA.spec
 src/CLAUDE.md
+venv/
