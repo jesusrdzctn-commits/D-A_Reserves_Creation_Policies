@@ -1,20 +1,17 @@
-"""RDA Pólizas D&A — controller.py: wires the GUI to the consolidation modules (confirm, run,
-summarise in a popup, always re-enable the buttons in a `finally`).
-Actions: execute_traspaso (step 1), execute_consolidacion (2), execute_poliza_sap (3: 'PÓLIZA SAP' of every template + ONE batch),
-execute_subida_sap (4: opens the upload in SAP, no F8 yet). The processes share no state, except that step 3
-hands the batch file(s) it produced to step 4 through the GUI.
-"""
+"""RDA Pólizas D&A — wires the GUI to the processing modules: confirm, run, summarise in a popup, and always re-enable the buttons in a `finally`.
+Actions: execute_traspaso (step 1), execute_consolidacion (2), execute_poliza_sap (3: 'PÓLIZA SAP' of every template + ONE batch), execute_subida_sap (4: opens the upload in SAP, no F8 yet).
+The steps share no state, except that step 3 hands the batch file(s) it produced to step 4 through the GUI."""
 
 import os
 from datetime import datetime
 from tkinter import filedialog, messagebox
 
-from Comparativos import HOJA_COMPARATIVO_AGRUPADOR, HOJA_COMPARATIVO_BU
-from Consolidacion import GRUPOS, HOJA_VARIACIONES, construir_variaciones, resolver_grupo
-from Create_Poliza_Batch import MAX_LINEAS_POR_POLIZA, fecha_contable, generar_poliza_batch
-from Create_Poliza_SAP import NOMBRES_HOJAS_LAYOUT, generar_poliza_sap
-from Reservas_Manuales import previsualizar_pegado, traspasar_templates
-from send_emails import (
+from build_comparison_pivots import HOJA_COMPARATIVO_AGRUPADOR, HOJA_COMPARATIVO_BU
+from build_variations_sheet import GRUPOS, HOJA_VARIACIONES, construir_variaciones, resolver_grupo
+from build_sap_batch_upload import MAX_LINEAS_POR_POLIZA, fecha_contable, generar_poliza_batch
+from fill_sap_journal_columns import NOMBRES_HOJAS_LAYOUT, generar_poliza_sap
+from paste_reserve_templates import previsualizar_pegado, traspasar_templates
+from email_channel_variations import (
     MODO_BORRADOR,
     MODO_ENVIAR,
     cargar_destinatarios,
@@ -23,7 +20,7 @@ from send_emails import (
     previsualizar_correos,
     ruta_destinatarios,
 )
-from Upload_SAP import SOCIEDAD, TIPO_DOC, TRANSACCION, preparar_subida_sap
+from preload_sap_upload import SOCIEDAD, TIPO_DOC, TRANSACCION, preparar_subida_sap
 from utils import claves_mes_actual_y_anterior, etiqueta_mes_es
 
 # How many unmatched concepts to list inside the popup before trimming, so the message box never grows taller than the screen.
@@ -73,7 +70,6 @@ class ReservasController:
         except OSError:
             return "?"
 
-    # --- Shared runner ---
     def _ejecutar(self, funcion):
         """Run one consolidation -> (True, resumen) | (False, mensaje); touches no buttons or popups."""
         try:
@@ -103,9 +99,8 @@ class ReservasController:
         ))
 
     def _ejecutar_poliza(self, templates, ruta_plantilla, mes=None):
-        """Step 3 end to end: 'PÓLIZA SAP' of EVERY template, then ONE 'Póliza Carga Batch' from all of them.
-        (True, {'layouts', 'batch', 'batch_error'}) when every layout worked, (False, mensaje) when one did not
-        (the batch is not attempted: a policy without that channel would be silently incomplete)."""
+        """Step 3 end to end: 'PÓLIZA SAP' of EVERY template, then ONE 'Póliza Carga Batch' from all of them. Returns (True, {'layouts', 'batch', 'batch_error'}) when every layout worked,
+        else (False, message): no batch is attempted, since a policy missing a channel would be silently incomplete."""
         layouts = []
         total = len(templates)
         for i, ruta in enumerate(templates, start=1):
@@ -133,7 +128,7 @@ class ReservasController:
         if "completad" not in self.gui.status_var.get():
             self.gui.set_status("✓ Listo para comenzar")
 
-    # --- PROCESO 1 — pestaña 'Variaciones' ---
+    # --- Steps 1-2: paste templates, 'Variaciones', e-mails ---
     def _revisar_templates(self, ruta_libro, templates, mes):
         """Dry run of the template paste: validates everything, writes nothing, returns (ok, confirmation text | error).
         Runs BEFORE the confirmation so the person sees how many rows are pasted and how many 'Base' rows are replaced."""
@@ -258,9 +253,8 @@ class ReservasController:
         finally:
             self._finalizar()
 
-    # --- PROCESO 2 (cont.) — correos de variaciones ---
     def execute_destinatarios(self):
-        """Recipients window: the addresses are saved per user, outside the project (see send_emails.ruta_destinatarios)."""
+        """Recipients window: the addresses are saved per user, outside the project (see email_channel_variations.ruta_destinatarios)."""
         try:
             actuales = cargar_destinatarios()
         except ValueError as e:
@@ -389,7 +383,7 @@ class ReservasController:
             texto += "\n\n⚠️ Sin correo: " + "; ".join(f"{c} ({m})" for c, m in resumen["omitidos"])
         return texto
 
-    # --- PROCESO 2 — sección 'PÓLIZA SAP' ---
+    # --- Step 3: 'PÓLIZA SAP' and batch ---
     @staticmethod
     def _canales_de_templates(templates):
         """([(template name, channel hint or None)], {channel: [names]} for any channel hinted twice, [channels not hinted]).
@@ -467,14 +461,12 @@ class ReservasController:
             ok, payload = self._ejecutar_poliza(templates, ruta_plantilla, mes)
             if ok and not payload["batch_error"]:
                 self.gui.marcar_paso("poliza", "listo")
-                # Step 4 uploads exactly the files this run produced, in order.
                 self.gui.set_archivos_subida(payload["batch"]["rutas"])
                 self.gui.set_status("✅ ¡Póliza SAP completada!")
                 messagebox.showinfo(
                     "Póliza SAP completada", self._texto_poliza(payload)
                 )
             elif ok:
-                # The layouts are done and saved; only the batch step failed.
                 self.gui.marcar_paso("poliza", "parcial")
                 self.gui.set_status(
                     "⚠️ Póliza SAP completada, pero la Póliza Carga Batch falló"
@@ -489,7 +481,7 @@ class ReservasController:
         finally:
             self._finalizar()
 
-    # --- PROCESO 3 — subida a SAP ---
+    # --- Step 4: upload to SAP ---
     @staticmethod
     def _siguiente_poliza(total, cargadas):
         """Position of the file step 4 should load now (None = do nothing). With several files it first asks about F8:
@@ -583,10 +575,9 @@ class ReservasController:
         finally:
             self._finalizar()
 
-    # --- Summary popups ---
+    # --- Result popups ---
     @staticmethod
     def _texto_variaciones(resumen):
-        """Build the 'Variaciones' popup text."""
         bloques = "\n".join(
             f"     • {titulo}: {n} concepto(s)"
             for titulo, n in resumen["conceptos_por_bloque"].items()

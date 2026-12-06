@@ -1,7 +1,5 @@
-"""RDA Pólizas D&A — shared helpers (month keys, output folders, Excel COM).
-'M06-26' (M + month + '-' + year) is the single source of truth for the 'Mes' column.
-win32com is imported inside abrir_excel(), so this file imports cleanly without Excel.
-"""
+"""RDA Pólizas D&A — shared helpers: month keys ('M06-26'), the Output folder and Excel helpers.
+win32com is only imported when Excel is opened, so this file also loads on machines without Excel."""
 
 import calendar
 import math
@@ -22,13 +20,11 @@ MESES_ES = {
 
 # --- Month keys ---
 def clave_mes(fecha):
-    """datetime(2026, 6, 15) -> 'M06-26'."""
     return fecha.strftime(FORMATO_CLAVE_MES)
 
 
 def parse_clave_mes(clave):
-    """'M06-26' -> datetime(2026, 6, 1). Raises ValueError on a malformed key
-    so a typo fails loudly instead of producing an empty matrix."""
+    """'M06-26' -> datetime(2026, 6, 1). A malformed key raises ValueError, so a typo fails loudly."""
     texto = str(clave).strip().upper()
     try:
         return datetime.strptime(texto, "M%m-%y")
@@ -57,7 +53,6 @@ def mes_de_cierre(fecha=None):
 
 
 def ultimo_dia_mes(fecha):
-    """Last day of the month of `fecha` (any day of October 2026 -> 31.10.2026)."""
     return fecha.replace(day=calendar.monthrange(fecha.year, fecha.month)[1])
 
 
@@ -91,7 +86,7 @@ def carpeta_output_desde_input(ruta_input):
     return os.path.join(ruta, "Output")
 
 
-# --- Excel COM plumbing (shared by Poliza_SAP and Comparativos) ---
+# --- Text, Excel-value and Excel helpers (shared by several steps) ---
 def norm_texto(texto):
     """Trim, upper-case and drop accents, tolerating None. 'Cebe' -> 'CEBE'."""
     if texto is None:
@@ -101,7 +96,7 @@ def norm_texto(texto):
     return " ".join(limpio.upper().split())
 
 
-# Excel error values as pywin32 returns them from Range.Value2 (CVErr ints).
+# Excel error codes (#N/A, #REF!...) as the numbers Excel hands to Python.
 CODIGOS_ERROR_EXCEL = {
     -2146826288: "#NULL!",
     -2146826281: "#DIV/0!",
@@ -115,7 +110,7 @@ CODIGOS_ERROR_EXCEL = {
 
 
 def error_de_excel(valor):
-    """Excel error text ('#N/A', '#REF!'...) of a cell value, or None. Accepts CVErr ints and literal text."""
+    """Error text ('#N/A', '#REF!'...) of a cell value, or None."""
     if isinstance(valor, bool):          # bool is an int subclass: exclude it first
         return None
     if isinstance(valor, int):
@@ -125,12 +120,12 @@ def error_de_excel(valor):
     return None
 
 
-# Zero-width/direction marks, BOM and soft hyphen: invisible and NOT removed by str.strip().
+# Invisible characters (zero-width marks, BOM, soft hyphen) that str.strip() does not remove.
 INVISIBLES = re.compile("[\u00ad\u200b-\u200f\u2060\ufeff]")
 
 
 def es_vacio_excel(valor):
-    """True for a cell that holds nothing visible: None, or text made only of whitespace/invisible characters."""
+    """True for an empty cell or one holding only blanks / invisible characters."""
     return valor is None or (isinstance(valor, str) and not INVISIBLES.sub("", valor).strip())
 
 
@@ -153,7 +148,7 @@ def motivo_reserva_omitida(valor):
     return None
 
 
-# Digits with optional, well-formed thousands commas: '1,23' and '1.234,50' are refused, never guessed.
+# Numbers with well-formed thousands commas only: '1,23' or '1.234,50' are refused, never guessed.
 _NUMERO = r"(?:[1-9][0-9]{0,2}(?:,[0-9]{3})+(?:\.[0-9]*)?|[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
 _IMPORTE = re.compile(rf"([+-])?\s*(\$)?\s*([+-])?\s*({_NUMERO})\s*([+-])?")
 _PARENTESIS = re.compile(r"(\$)?\s*\((.*)\)")

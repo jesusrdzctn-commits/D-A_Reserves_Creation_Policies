@@ -1,35 +1,11 @@
-"""
-RDA Pólizas D&A — interfaz_GUI.py
-=================================
-
-tkinter GUI for the month-end close of the two Reservas workbooks. Four steps,
-top to bottom, the way the stakeholder runs them every month:
-
-    1  Traspasar templates   the five 'RESERVAS <CANAL>' templates (tabs
-                             'Reservas Manuales' + 'Reservas Rentas') -> 'Base'
-                             of a COPY of the Creación de Reservas workbook
-    2  Consolidar Variaciones  pestaña 'Variaciones' + tablas dinámicas, on that copy
-    3  Generar Póliza SAP    the SAME templates as step 1 -> sección 'PÓLIZA SAP' of each tab,
-                             then ONE plantilla 'Póliza Carga Batch' (.xlsx) for all channels,
-                             the file SAP gets
-    4  Subir a SAP           opens the upload transaction in SAP GUI and loads the 'Póliza Carga
-                             Batch' that step 3 generated (it does not execute it yet)
-
-Design: the look of a trade-spend / Discounts & Allowances workbench. A navy side
-rail holds the context (period) and the progress of the close, one coloured dot
-per step (pending / next / running / done / partial / error); the work area holds
-one card per step with its inputs and ONE primary button; a status strip at the
-bottom says what is happening. Colour carries meaning (green done, amber
-attention, red error), never decoration.
-
-Each step owns its pickers and its button because they are separate inputs with
-separate failures: if the layout is open in Excel, step 2 must still work.
-
-No SAP, no pandas and no Excel imports here on purpose: this file can be opened
-and clicked through on any machine with `python interfaz_GUI.py`. The controller
-plugs in the callbacks, the channel detector for the file names, and reports
-the state of each step with marcar_paso().
-"""
+"""RDA Pólizas D&A — main window (tkinter). Four steps, top to bottom, as the stakeholder runs them every month:
+  1  Traspasar templates    the five 'RESERVAS <CANAL>' templates -> 'Base' of a COPY of the Creación de Reservas workbook
+  2  Consolidar Variaciones 'Variaciones' sheet + PivotTables on that copy (and the e-mail to each channel)
+  3  Generar Póliza SAP     the same templates -> 'PÓLIZA SAP' of each tab, then ONE 'Póliza Carga Batch' for all channels
+  4  Subir a SAP            opens the upload in SAP GUI and loads that batch (it does not execute it yet)
+A navy side rail shows the period and the progress of the close; each step has its own card, inputs and ONE button, because steps fail
+independently (a layout open in Excel must not block step 2). No SAP, pandas or Excel imports on purpose: the window can be clicked
+through on any machine with `python GUI_frontend.py`. The controller plugs in the callbacks and reports each step's state with marcar_paso()."""
 
 import json
 import os
@@ -40,11 +16,9 @@ from tkinter import filedialog, messagebox
 
 from utils import claves_mes_actual_y_anterior, etiqueta_mes_es
 
-# Which extensions each picker offers. The OT layout is a plain .xlsx, like the
-# rest of the files (the old WHSL layout was a binary .xlsb).
+# Which extensions each picker offers (all plain .xlsx / .xlsm; the old WHSL layout was a binary .xlsb).
 FILTRO_VARIACIONES = [("Libros de Excel", "*.xlsx *.xlsm"),
                       ("Todos los archivos", "*.*")]
-# The 'Póliza Carga Batch' template is a plain .xlsx (the file SAP receives).
 FILTRO_BATCH       = [("Libros de Excel", "*.xlsx *.xlsm"),
                       ("Todos los archivos", "*.*")]
 # The five 'RESERVAS MANUALES <CANAL>' templates (several can be picked at once).
@@ -54,20 +28,18 @@ FILTRO_TEMPLATES   = [("Libros de Excel", "*.xlsx *.xlsm"),
 FUENTE = "Segoe UI"
 
 
-# ----------------------------------------------------------------------
-# Palette and step states
-# ----------------------------------------------------------------------
+# --- Palette and step states ---
 class Paleta:
-    fondo     = "#F3F5F9"   # work area
+    fondo     = "#F3F5F9"
     tarjeta   = "#FFFFFF"
     borde     = "#DDE3EE"
-    campo     = "#F5F7FB"   # entries and lists
+    campo     = "#F5F7FB"
     navy      = "#00094F"   # side rail, primary
-    navy_suave = "#1A2370"  # lines on the rail
+    navy_suave = "#1A2370"
     navy_brillo = "#2C3894" # light edge of the rail (catches the "light")
     sombra    = "#000521"   # tint of the shadow the rail casts
     texto     = "#1B2540"
-    suave     = "#6B7690"   # secondary text
+    suave     = "#6B7690"
     riel_texto = "#AEB8E6"  # secondary text on the rail
     acento    = "#080808"
     negro     = "#000000"   # 'Examinar...' buttons
@@ -96,7 +68,6 @@ PASOS = (
 
 
 def _oscurecer(color, factor=0.12):
-    """'#RRGGBB' darkened by `factor` (hover / pressed states)."""
     r, g, b = (int(color[i:i + 2], 16) for i in (1, 3, 5))
     return "#%02X%02X%02X" % tuple(int(c * (1 - factor)) for c in (r, g, b))
 
@@ -122,10 +93,7 @@ def _degradado_sombra(fondo, tinte, ancho, opacidad):
 
 
 def activar_dpi_alto():
-    """
-    Ask Windows not to bitmap-stretch the window on high-DPI screens (blurry
-    text). Must run BEFORE tk.Tk() is created. No-op elsewhere; never raises.
-    """
+    """Asks Windows not to bitmap-stretch the window on high-DPI screens (blurry text). Must run BEFORE tk.Tk() is created; no-op elsewhere."""
     if sys.platform != "win32":
         return
     try:
@@ -139,28 +107,17 @@ def activar_dpi_alto():
 
 
 def _ruta_config():
-    """
-    Where config.json lives, so the app remembers the last workbooks used.
-
-    Next to the executable when frozen by PyInstaller, next to this file when
-    run as a script. That way each machine keeps its own paths without anybody
-    touching the code.
-    """
-    if getattr(sys, "frozen", False):        # running as .exe (PyInstaller)
+    """Where config.json lives (the last workbooks used): next to the .exe when frozen by PyInstaller, next to this file otherwise."""
+    if getattr(sys, "frozen", False):
         base = os.path.dirname(sys.executable)
-    else:                                    # running as a .py script
+    else:
         base = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base, "config.json")
 
 
-# ----------------------------------------------------------------------
-# Rounded button (tk.Button cannot round its corners)
-# ----------------------------------------------------------------------
+# --- Rounded button (tk.Button cannot round its corners) ---
 class BotonRedondeado(tk.Canvas):
-    """
-    A flat, rounded, hover-aware button drawn on a Canvas. Works with the mouse
-    and with the keyboard (Tab to reach it, Enter / Space to press it).
-    """
+    """A flat, rounded, hover-aware button drawn on a Canvas; works with the mouse and the keyboard (Tab to reach it, Enter / Space to press it)."""
     DESHABILITADO = "#C9CFDC"
 
     def __init__(self, parent, texto, comando, color, fondo_padre,
@@ -185,7 +142,6 @@ class BotonRedondeado(tk.Canvas):
         self.bind("<Return>",          lambda _e: self._invocar())
         self.bind("<space>",           lambda _e: self._invocar())
 
-    # --- drawing ------------------------------------------------------
     def _estado(self, **cambios):
         for clave, valor in cambios.items():
             setattr(self, f"_{clave}", valor)
@@ -211,7 +167,6 @@ class BotonRedondeado(tk.Canvas):
         self.create_polygon(puntos, smooth=True, fill=relleno, outline=borde, width=2)
         self.create_text(w / 2, h / 2, text=self._texto, fill=self._fg, font=self._fuente)
 
-    # --- behaviour ----------------------------------------------------
     def _al_presionar(self, _evento):
         if self._habilitado:
             self._estado(presionado=True)
@@ -237,9 +192,7 @@ class BotonRedondeado(tk.Canvas):
         self._dibujar()
 
 
-# ----------------------------------------------------------------------
-# Progress bar (hand-drawn: ttk themes disagree on how to paint one)
-# ----------------------------------------------------------------------
+# --- Progress bar (hand-drawn: ttk themes disagree on how to paint one) ---
 class BarraProgreso(tk.Canvas):
     """A thin 0-100 progress bar. `barra.valor = 40` moves it."""
 
@@ -268,9 +221,7 @@ class BarraProgreso(tk.Canvas):
             self.create_rectangle(0, 0, ancho, h, fill=self._color, outline=self._color)
 
 
-# ----------------------------------------------------------------------
-# The window
-# ----------------------------------------------------------------------
+# --- The window ---
 class ReservasGUI:
     def __init__(self, root):
         self.root = root
@@ -278,55 +229,42 @@ class ReservasGUI:
         self.root.configure(bg=Paleta.fondo)
         self._ajustar_ventana()
 
-        # Callbacks the controller plugs in.
-        self.on_traspasar  = None   # templates -> 'Base' (copy of archivo 1)
-        self.on_consolidar = None   # archivo 1 -> 'Variaciones'
-        self.on_poliza     = None   # archivo 2 -> 'PÓLIZA SAP'
-        self.on_subir      = None   # Carga Batch -> SAP (opens the transaction, no F8 yet)
-        self.on_enviar_correos = None   # 'Variaciones' -> one e-mail per channel (step 2, after consolidating)
-        self.on_destinatarios  = None   # opens the recipients window (step 2)
+        self.on_traspasar  = None
+        self.on_consolidar = None
+        self.on_poliza     = None
+        self.on_subir      = None
+        self.on_enviar_correos = None
+        self.on_destinatarios  = None
 
         self._config_file = _ruta_config()
         cfg = self._cargar_config()
 
-        # 'ultimo_archivo' is the key the single-file version wrote. Reading it
-        # as a fallback means an existing config.json out in the wild keeps
-        # working instead of coming back empty.
+        # 'ultimo_archivo' is the key of the single-file version: read as a fallback so existing config.json files keep working.
         self.archivo_var = tk.StringVar(
             value=(cfg.get("ultimo_archivo_variaciones")
                    or cfg.get("ultimo_archivo") or "").strip()
         )
         self.poliza_templates_var = tk.StringVar()
-        # Empty 'Póliza Carga Batch' template that step 3 fills at the end.
         self.archivo_batch_var = tk.StringVar(
             value=(cfg.get("ultimo_archivo_batch") or "").strip()
         )
-        # Empty = the month the code is being run (the spec's default). Typing
-        # a key such as M07-26 re-runs a past month, which is also how the demo
-        # is driven when the test file holds older months.
         self.mes_var = tk.StringVar(value="")
 
-        # The month's 'RESERVAS MANUALES' templates. Deliberately NOT restored
-        # from config.json: last month's files must never sit pre-selected and
-        # get pasted again by a forgetful click. Only the FOLDER is remembered,
-        # so the file dialog opens where the templates usually live.
+        # Templates are NOT restored from config.json (last month's files must never be pre-selected and pasted again); only their FOLDER is remembered.
         self.templates = []
         self.carpeta_templates = (cfg.get("ultima_carpeta_templates") or "").strip()
 
-        # The 'Póliza Carga Batch' file(s) step 3 produced in THIS session (step 4 uploads them one at a time) and how
-        # many are already loaded in SAP. NOT restored from config.json: last month's file must never sit armed.
+        # 'Póliza Carga Batch' file(s) of THIS session's step 3 (step 4 uploads them one at a time) and how many are loaded in SAP; NOT restored from config.json.
         self.rutas_subida = []
         self.indice_subida = 0
 
-        # Channel checklist: the controller says which channels to expect and how
-        # to read one from a file name (the GUI knows nothing about the rules).
         self._canales_esperados = []
         self._detector_canal = None
         self._chips_canal = {}
 
         self._estado_paso = {clave: "pendiente" for clave, *_ in PASOS}
-        self._chips_paso = {}       # card chips
-        self._riel_paso = {}        # rail rows: (circle canvas, state label)
+        self._chips_paso = {}
+        self._riel_paso = {}
         self._ocupado = False
 
         self._build_ui()
@@ -334,12 +272,8 @@ class ReservasGUI:
         self._actualizar_preview_mes()
         self.archivo_var.trace_add("write", lambda *_: self._actualizar_archivo_trabajo())
         self._actualizar_archivo_trabajo()
-        # Last: the window is measured once every chip and label already has its text.
         self._ajustar_al_contenido()
 
-    # ------------------------------------------------------------------
-    # Window geometry
-    # ------------------------------------------------------------------
     def _ajustar_ventana(self):
         """Centered, scaled for high-DPI screens and never taller than the screen."""
         escala = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
@@ -362,9 +296,6 @@ class ReservasGUI:
         self.root.geometry(f"{ancho}x{alto}+{x}+{y}")
         self.root.minsize(min(self.root.winfo_reqwidth(), ancho), min(self.root.winfo_reqheight(), alto))
 
-    # ------------------------------------------------------------------
-    # config.json
-    # ------------------------------------------------------------------
     def _cargar_config(self):
         try:
             with open(self._config_file, "r", encoding="utf-8") as f:
@@ -389,9 +320,7 @@ class ReservasGUI:
             # Not critical: the app keeps working without saved paths.
             print(f"[CONFIG] No se pudo guardar la configuración: {e}")
 
-    # ------------------------------------------------------------------
-    # UI
-    # ------------------------------------------------------------------
+    # --- Building the window ---
     def _build_ui(self):
         riel = tk.Frame(self.root, bg=Paleta.navy, width=270)
         riel.pack(side=tk.LEFT, fill="y")
@@ -414,18 +343,16 @@ class ReservasGUI:
         cuadricula.rowconfigure(1, weight=1)
         self._build_tarjeta_traspaso(cuadricula).grid(
             row=0, column=0, columnspan=3, sticky="nsew", pady=(0, 12))
-        # Margins (0,8) / (4,4) / (8,0): 12 px between cards and the three come out exactly as wide.
         self._build_tarjeta_consolidacion(cuadricula).grid(
             row=1, column=0, sticky="nsew", padx=(0, 8))
         self._build_tarjeta_poliza(cuadricula).grid(row=1, column=1, sticky="nsew", padx=4)
         self._build_tarjeta_subida(cuadricula).grid(row=1, column=2, sticky="new", padx=(8, 0))
 
-    # --- side rail ----------------------------------------------------
     def _dibujar_sombra_riel(self, riel):
         """3D look: a soft shadow cast on the work area plus a light 1 px edge on the rail itself."""
         ancho = 18      # narrower than the 20 px gutter next to the rail, so it never touches a card
         sombra = tk.Canvas(self.root, width=ancho, bg=Paleta.fondo, highlightthickness=0, bd=0)
-        alto = self.root.winfo_screenheight()   # taller than any window: the canvas clips the lines
+        alto = self.root.winfo_screenheight()
         for x, color in enumerate(_degradado_sombra(Paleta.fondo, Paleta.sombra, ancho, 0.34)):
             sombra.create_line(x, 0, x, alto, fill=color)
         # Overlay glued to the rail's right edge: it takes no layout space.
@@ -445,8 +372,7 @@ class ReservasGUI:
 
         self._separador_riel(riel)
 
-        # Period: belongs to the whole close (the paste checks the templates against
-        # it, the matrices compare it with the previous month).
+        # Period: belongs to the whole close (the paste checks the templates against it, the matrices compare it with the previous month).
         periodo = tk.Frame(riel, bg=Paleta.navy, padx=22, pady=6)
         periodo.pack(fill="x")
         self._titulo_riel(periodo, "PERIODO DE CIERRE")
@@ -475,7 +401,6 @@ class ReservasGUI:
 
         self._separador_riel(riel)
 
-        # Progress of the close
         avance = tk.Frame(riel, bg=Paleta.navy, padx=22, pady=6)
         avance.pack(fill="x")
         self._titulo_riel(avance, "AVANCE DEL CIERRE")
@@ -493,7 +418,6 @@ class ReservasGUI:
             estado.pack(anchor="w")
             self._riel_paso[clave] = (circulo, estado, numero)
 
-        # Footer of the rail: reassurance, in plain words.
         tk.Label(
             riel,
             text="Cada paso pide confirmación\nantes de escribir. Los archivos\n"
@@ -510,7 +434,6 @@ class ReservasGUI:
     def _separador_riel(riel):
         tk.Frame(riel, bg=Paleta.navy_suave, height=1).pack(fill="x", padx=22, pady=10)
 
-    # --- cards --------------------------------------------------------
     def _tarjeta(self, parent, paso, descripcion=None):
         """A white card with a numbered header, a state chip and (optionally) a description."""
         numero, titulo = next((n, t) for c, n, _, t in PASOS if c == paso)
@@ -669,7 +592,6 @@ class ReservasGUI:
         self._actualizar_archivo_subida()
         return marco
 
-    # --- footer -------------------------------------------------------
     def _build_pie(self, parent):
         pie = tk.Frame(parent, bg=Paleta.fondo)
         pie.pack(side=tk.BOTTOM, fill="x", pady=(12, 0))
@@ -695,9 +617,7 @@ class ReservasGUI:
         self.progreso = BarraProgreso(self.progreso_marco, Paleta.fondo)
         self._pintar_punto(Paleta.verde)
 
-    # --- small widgets ------------------------------------------------
     def _etiqueta(self, parent, texto, pady=(0, 3)):
-        """Small caption above a field, so each picker says what it expects."""
         tk.Label(parent, text=texto, font=(FUENTE, 8, "bold"), fg=Paleta.texto,
                  bg=Paleta.tarjeta, anchor="w").pack(fill="x", pady=pady)
 
@@ -728,14 +648,9 @@ class ReservasGUI:
         self.punto.delete("all")
         self.punto.create_oval(1, 1, 11, 11, fill=color, outline=color)
 
-    # ------------------------------------------------------------------
-    # Step states (the controller reports them)
-    # ------------------------------------------------------------------
+    # --- Step states (the controller reports them) ---
     def marcar_paso(self, paso, estado):
-        """
-        Set the state of one step: paso in ('traspaso', 'consolidacion', 'poliza', 'subida'),
-        estado in ('pendiente', 'en_curso', 'listo', 'parcial', 'error').
-        """
+        """Sets the state of one step: paso in ('traspaso', 'consolidacion', 'poliza', 'subida'), estado in ('pendiente', 'en_curso', 'listo', 'parcial', 'error')."""
         if paso not in self._estado_paso:
             raise ValueError(f"Paso desconocido: {paso!r}")
         if estado not in ESTADOS or estado == "siguiente":
@@ -745,11 +660,7 @@ class ReservasGUI:
         self.root.update_idletasks()
 
     def _estados_mostrados(self):
-        """
-        State of each step as shown. 'Siguiente' is not stored: it is the first
-        pending step after the last one that was already run (or the first step,
-        if none was), and only while nothing is running.
-        """
+        """State of each step as shown. 'Siguiente' is not stored: it is the first pending step after the last one already run (or the first step), and only while nothing is running."""
         estados = dict(self._estado_paso)
         orden = [clave for clave, *_ in PASOS]
         if "en_curso" in estados.values():
@@ -779,9 +690,7 @@ class ReservasGUI:
             circulo.create_text(15, 15, text=simbolo, fill=texto, font=(FUENTE, 10, "bold"))
             etiqueta.configure(text=ESTADOS[estado][0])
 
-    # ------------------------------------------------------------------
-    # Pickers
-    # ------------------------------------------------------------------
+    # --- File pickers ---
     def _elegir(self, variable, titulo, filtros):
         ruta = filedialog.askopenfilename(
             title=titulo,
@@ -806,7 +715,6 @@ class ReservasGUI:
             FILTRO_BATCH,
         )
 
-    # --- RESERVAS MANUALES templates --------------------------------------
     @staticmethod
     def _clave_ruta(ruta):
         """Identity of a path for duplicate checks (case-insensitive on Windows)."""
@@ -845,12 +753,8 @@ class ReservasGUI:
         self._refrescar_templates()
 
     def configurar_canales(self, canales_esperados, detector):
-        """
-        Show the channel checklist of step 1. `canales_esperados` is the list of
-        channel names (['ECOMM', 'HD', ...]); `detector(ruta)` returns the channel
-        a file NAME points at, or None. Only a hint: the real channel comes from
-        the template title and is validated by the paste.
-        """
+        """Shows the channel checklist of step 1: `canales_esperados` = ['ECOMM', 'HD', ...]; `detector(ruta)` returns the channel a file NAME points at, or None.
+        Only a hint: the real channel comes from the template title and is validated by the paste."""
         self._canales_esperados = list(canales_esperados)
         self._detector_canal = detector
         for hijo in self.canales_fila.winfo_children():
@@ -937,9 +841,6 @@ class ReservasGUI:
         self.archivo_subida_var.set(texto)
         self.subir_btn.poner_texto(boton)
 
-    # ------------------------------------------------------------------
-    # Handlers
-    # ------------------------------------------------------------------
     def _handle_traspasar(self):
         self._disparar(self.on_traspasar, self.validate_traspaso,
                        self.get_archivo)
@@ -980,9 +881,7 @@ class ReservasGUI:
                 f"Funcionalidad no conectada\n\nArchivo: {accesor()}",
             )
 
-    # ------------------------------------------------------------------
-    # Validation
-    # ------------------------------------------------------------------
+    # --- Validation ---
     def _validar_ruta(self, ruta, etiqueta, extensiones=None):
         """Shared checks: something was chosen, it exists, and it looks right."""
         if not ruta:
@@ -1035,8 +934,7 @@ class ReservasGUI:
         return True
 
     def _validar_templates(self, aviso_vacio, excluidos=()):
-        """Checks shared by steps 1 and 3 over the templates list: at least one, each exists and is a workbook,
-        none is Excel's '~$' lock file, none is one of `excluidos` (files that must not be fed to itself)."""
+        """Checks shared by steps 1 and 3 over the templates list: at least one, each exists and is a workbook, none is one of `excluidos` (files that must not be fed to themselves)."""
         templates = self.get_templates()
         if not templates:
             messagebox.showerror("Faltan los templates", aviso_vacio)
@@ -1047,8 +945,7 @@ class ReservasGUI:
             if not self._validar_ruta(ruta, "un template RESERVAS MANUALES",
                                       {".xlsx", ".xlsm"}):
                 return False
-            # '~$name.xlsx' is the lock file Excel leaves next to a workbook that
-            # is open: not a workbook at all.
+            # '~$name.xlsx' is the lock file Excel leaves beside an open workbook: not a workbook at all.
             if os.path.basename(ruta).startswith("~$"):
                 messagebox.showerror(
                     "Archivo temporal de Excel",
@@ -1111,13 +1008,10 @@ class ReservasGUI:
             return True
         return self._validar_ruta(ruta, "la Póliza Carga Batch", {".xlsx", ".xlsm"})
 
-    # Kept so any older call site (or a quick test script) still works.
     def validate(self):
         return self.validate_variaciones()
 
-    # ------------------------------------------------------------------
-    # Accessors used by the controller
-    # ------------------------------------------------------------------
+    # --- Accessors used by the controller ---
     def get_archivo(self):
         return self.archivo_var.get().strip()
 
@@ -1162,14 +1056,8 @@ class ReservasGUI:
         return self.mes_var.get().strip().upper() or None
 
     def set_status(self, message):
-        """
-        Show a progress / result line. The colour of the dot follows the leading
-        symbol of the message (✅ green, ❌ red, ⚠ amber, anything else blue).
-        While a step is running every message also advances the progress bar a
-        fraction of what is left (it never reaches 100%: the length of a step is
-        not known), since the steps run on the UI thread and a timer-driven
-        animation would freeze.
-        """
+        """Shows a progress / result line; the dot colour follows the leading symbol (✅ green, ❌ red, ⚠ amber, anything else blue).
+        While a step runs each message also advances the progress bar a fraction of what is left (never 100%: a step's length is unknown); steps run on the UI thread, where a timer animation would freeze."""
         self.status_var.set(message)
         inicio = message.lstrip()[:1]
         if inicio in ("✅", "✓"):
@@ -1185,9 +1073,6 @@ class ReservasGUI:
             self.progreso.valor = self.progreso.valor + (95.0 - self.progreso.valor) * 0.12
         self.root.update_idletasks()
 
-    # ------------------------------------------------------------------
-    # Recipients window (the addresses are confidential: the controller stores them, never this file)
-    # ------------------------------------------------------------------
     def editar_destinatarios(self, canales, actuales, guardar, ubicacion=""):
         """Modal window: one 'Para' and one 'CC' field per channel. `canales` = [(key, title)], `actuales` = {key: {'para': [..],
         'cc': [..]}}. `guardar(datos)` validates and saves, returns the clean dict or raises ValueError (shown, window stays open).
@@ -1248,7 +1133,6 @@ class ReservasGUI:
                         ancho=110).pack(side=tk.RIGHT, padx=(0, 8))
         ventana.bind("<Escape>", lambda _e: ventana.destroy())
 
-        # Centered over the main window, modal until closed.
         ventana.update_idletasks()
         x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - ventana.winfo_reqwidth()) // 2)
         y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - ventana.winfo_reqheight()) // 3)
@@ -1258,9 +1142,6 @@ class ReservasGUI:
         self.root.wait_window(ventana)
         return resultado["datos"]
 
-    # ------------------------------------------------------------------
-    # Button state
-    # ------------------------------------------------------------------
     def _botones(self):
         return (self.traspasar_btn, self.consolidar_btn, self.correos_btn, self.destinatarios_btn,
                 self.poliza_btn, self.subir_btn)

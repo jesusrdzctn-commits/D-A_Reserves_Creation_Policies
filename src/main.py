@@ -3,14 +3,14 @@
 import tkinter as tk
 
 from controller import ReservasController
-from interfaz_GUI import ReservasGUI, activar_dpi_alto
+from GUI_frontend import ReservasGUI, activar_dpi_alto
 
 
 def main():
     activar_dpi_alto()   # before tk.Tk(): sharp text on high-DPI screens
     root = tk.Tk()
     gui = ReservasGUI(root)
-    ReservasController(gui)   # plugs the GUI callbacks in
+    ReservasController(gui)
     root.mainloop()
 
 

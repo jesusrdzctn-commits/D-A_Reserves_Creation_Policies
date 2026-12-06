@@ -1,8 +1,6 @@
-"""RDA Pólizas D&A — fills 'PÓLIZA SAP' (R:Y) on BOTH tabs of the OT layout through Excel COM.
-Columns are found by HEADER (never by letter); lookups use the layout's own 'Catalogo'.
-Validates everything first, writes on a temp copy and renames at the end.
-Formula spec and decisions: claude/hallazgos-layout-ot.md
-"""
+"""RDA Pólizas D&A — fills the eight 'PÓLIZA SAP' columns (R:Y) on BOTH tabs of the OT layout through Excel COM.
+Columns are found by HEADER (never by letter); lookups use the layout's own 'Catalogo' tab.
+Validates everything first, writes on a temporary copy and renames it at the end. Formula spec and decisions: claude/hallazgos-layout-ot.md (Project docs)."""
 
 import math
 import os
@@ -70,8 +68,7 @@ COLUMNAS_POLIZA = (
      "prefijo": "CONCEPTO"},
 )
 
-# Column that carries the AMOUNT (control total, and Debit/Credit source in the batch). REDONDEO is the
-# last link of MXN -> REDONDEO; the batch warns when it differs from 'mxn'. Change here to use 'mxn'.
+# Column that carries the AMOUNT (control total and Debit/Credit source in the batch). REDONDEO is the last step of MXN -> REDONDEO; change here to use 'mxn'.
 CLAVE_MONTO = "redondeo"
 
 # Columns that decide how far the section goes: the HIGHEST last row wins, so one blank cell
@@ -119,7 +116,6 @@ ESPERA_SEG = 0.6
 
 # --- Small helpers ---
 def titulo_de(clave):
-    """Header of one of the eight 'PÓLIZA SAP' columns, by key."""
     for spec in COLUMNAS_POLIZA:
         if spec["clave"] == clave:
             return spec["encabezado"]
@@ -429,10 +425,8 @@ def validar_catalogo(catalogo):
 
 # --- Input validation (nothing is written until this passes) ---
 def validar_entradas(seccion):
-    """Check one tab's input cells BEFORE writing: present, free of Excel errors, RESERVA ($) a finite number.
-    Rows whose RESERVA ($) carries no amount (0, blank, '-') are left out of the policy and not checked further.
-    Returns (problems, omitted, converted): problems = {'hoja', 'titulo', 'tipo', 'total', 'celdas'};
-    omitted = {'cero': n, 'blanco': [cells], 'guion': [cells]}; converted = RESERVA ($) typed as text, still to be written."""
+    """Checks one tab's inputs BEFORE writing: present, free of Excel errors, RESERVA ($) a finite number. Rows without an amount (0, blank, '-') are left out of the policy.
+    Returns (problems, omitted, converted): problems = [{'hoja', 'titulo', 'tipo', 'total', 'celdas'}]; omitted = {'cero': n, 'blanco': [cells], 'guion': [cells]}; converted = amounts typed as text, still to be written."""
     ws, nombre = seccion["hoja"], seccion["nombre"]
     ini, fin = seccion["fila_inicio"], seccion["fila_fin"]
     leidas = {
@@ -536,7 +530,6 @@ def _avisos_omitidas(omitidas):
 
 
 def _texto_problemas_entradas(problemas):
-    """Readable message for the input problems found in the layout."""
     total = sum(p["total"] for p in problemas)
     lineas = []
     for p in problemas:
@@ -624,7 +617,6 @@ def _activar(ws):
 
 
 def _vinculos_externos(wb):
-    """Sources of the external links the workbook still carries ([] if none)."""
     try:
         fuentes = wb.LinkSources(XL_EXCEL_LINKS)
     except Exception:
@@ -633,8 +625,7 @@ def _vinculos_externos(wb):
 
 
 def _procesar_libro(ruta, convertir_a_valores, update_status):
-    """Everything that needs Excel, on the working copy at `ruta`; returns the summary (without 'ruta').
-    Raises ValueError for anything the person can fix; with ABORTAR_SI_HAY_ERRORES the summary carries 'bloqueado'."""
+    """Everything that needs Excel, on the working copy at `ruta`; returns the summary. ValueError for anything the person can fix; with ABORTAR_SI_HAY_ERRORES the summary carries 'bloqueado'."""
     app = wb = pythoncom = None
     calculo_previo = None
     try:
@@ -648,7 +639,6 @@ def _procesar_libro(ruta, convertir_a_valores, update_status):
         # RESERVA ($) may be a formula (rents tab): validate what Excel shows, not a stale cache.
         app.CalculateFull()
 
-        # --- 1. Read and validate EVERYTHING (nothing is written yet) --------
         update_status("🔎 Revisando las pestañas del layout...")
         secciones, avisos = localizar_secciones(wb)
 
@@ -675,7 +665,7 @@ def _procesar_libro(ruta, convertir_a_valores, update_status):
                 f"datos {s['fila_inicio']}–{s['fila_fin']} ({s['filas']:,} renglones)"
             )
 
-        # --- 2. Write (manual calculation: a recalculation per write is minutes, not seconds) ---
+        # Manual calculation while writing: recalculating after every write takes minutes, not seconds.
         app.Calculation = XL_CALC_MANUAL
 
         for s in secciones:
@@ -685,7 +675,6 @@ def _procesar_libro(ruta, convertir_a_valores, update_status):
 
             _escribir_convertidas(ws, cols["reserva"]["idx"], convertidas[s["nombre"]])
 
-            # Never above fila_inicio: rows 1-5 hold the title, banner and totals.
             if LIMPIAR_ANTES:
                 fila_usada = max(int(ws.UsedRange.Row + ws.UsedRange.Rows.Count - 1), fin)
                 for spec in COLUMNAS_POLIZA:
@@ -708,7 +697,6 @@ def _procesar_libro(ruta, convertir_a_valores, update_status):
                         valor = str(valor)
                     rango.Value = valor
 
-        # --- 3. Calculate and look for failed lookups ---------------------
         update_status("🧮 Recalculando el libro...")
         app.Calculation = XL_CALC_AUTOMATIC
         app.CalculateFullRebuild()
@@ -745,7 +733,6 @@ def _procesar_libro(ruta, convertir_a_valores, update_status):
                 f"empató en '{HOJA_CATALOGO}'."
             )
 
-        # --- 4. Control totals ---------------------------------------------
         letra_ct = lambda s: s["columnas"][CLAVE_MONTO]["letra"]   # noqa: E731
         hojas_resumen, total_control = [], 0.0
         for s in secciones:
@@ -769,7 +756,6 @@ def _procesar_libro(ruta, convertir_a_valores, update_status):
                 ],
             })
 
-        # --- 5. Freeze the formulas into values --------------------------
         if convertir_a_valores and not bloqueado:
             update_status("🧊 Congelando fórmulas a valores...")
             for s in secciones:
@@ -780,8 +766,6 @@ def _procesar_libro(ruta, convertir_a_valores, update_status):
                     letra = s["columnas"][spec["clave"]]["letra"]
                     _congelar_a_valores(app, s["hoja"], letra, s["fila_inicio"], s["fila_fin"])
 
-        # The example row's external link is overwritten but stays in the workbook and
-        # makes Excel prompt for updates on every open.
         vinculos = _vinculos_externos(wb)
         if vinculos:
             avisos.append(
@@ -838,10 +822,8 @@ def generar_poliza_sap(
     convertir_a_valores=None,
     callback_status=None,
 ):
-    """Fill 'PÓLIZA SAP' on both tabs of the OT layout; ruta_salida=None -> 'Output' beside the input.
-    Returns: ruta, hojas, hoja, filas, columnas, total_control, columna_control, errores, total_errores,
-    advertencias, convertido_a_valores. Raises FileNotFoundError/ValueError for fixable problems,
-    PermissionError if the destination is open in Excel, RuntimeError without pywin32/Excel."""
+    """Fills 'PÓLIZA SAP' on both tabs of the OT layout; ruta_salida=None -> 'Output' beside the input. Raises FileNotFoundError / ValueError (fixable), PermissionError (destination open in Excel), RuntimeError (no pywin32 / Excel).
+    Returns: ruta, hojas, filas, columnas, total_control, columna_control, errores, total_errores, advertencias, convertido_a_valores."""
     def update_status(mensaje):
         if callback_status:
             callback_status(mensaje)
@@ -857,7 +839,6 @@ def generar_poliza_sap(
             f"mientras el libro está abierto, no el layout. Elige el archivo sin '~$'."
         )
 
-    # --- Where the result goes ----------------------------------------
     if sobrescribir_original:
         ruta_final = os.path.abspath(ruta_libro)
         ruta_trabajo = ruta_final
@@ -877,7 +858,6 @@ def generar_poliza_sap(
             os.path.dirname(ruta_final), f"_tmp{os.getpid()}_{os.path.basename(ruta_final)}"
         )
         update_status("📑 Copiando el libro (el original no se toca)...")
-        # copy2 keeps the bytes, so Save() writes the same format back (no SaveAs / FileFormat).
         shutil.copy2(ruta_libro, ruta_trabajo)
 
     try:
@@ -886,7 +866,6 @@ def generar_poliza_sap(
             update_status("📦 Dejando el archivo final...")
             _promover(ruta_trabajo, ruta_final)
     finally:
-        # Whatever happened, no temporary file stays behind.
         if ruta_trabajo != ruta_final and os.path.exists(ruta_trabajo):
             try:
                 os.remove(ruta_trabajo)
@@ -899,7 +878,7 @@ def generar_poliza_sap(
     return resumen
 
 
-# --- Standalone run: python Create_Poliza_SAP.py ---
+# --- Standalone run: python fill_sap_journal_columns.py ---
 if __name__ == "__main__":
     print("=== Prueba de 'PÓLIZA SAP' (standalone) ===")
     ruta = input("Ruta del Layout OT (.xlsx): ").strip().strip('"')

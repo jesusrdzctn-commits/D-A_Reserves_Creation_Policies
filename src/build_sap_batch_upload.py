@@ -1,8 +1,6 @@
-"""RDA Pólizas D&A — builds the 'Póliza Carga Batch' ('GL Posting Upload') from the finished 'PÓLIZA SAP' of the channel
-layouts: one debit block, then one credit block with the SAME rows. Above MAX_LINEAS_POR_POLIZA lines it is split into
-several files, each balanced on its own. Rows without an amount (0, blank, '-') are left out. Fills the orange fields and
-the credit GL Account, adds 'Validación - Cifras Control', reads everything back and saves only if all files match.
-"""
+"""RDA Pólizas D&A — builds the 'Póliza Carga Batch' ('GL Posting Upload') from the finished 'PÓLIZA SAP' of the channel layouts: one debit block, then one credit block with the SAME rows.
+Above MAX_LINEAS_POR_POLIZA lines it splits into several files, each balanced on its own; rows without an amount (0, blank, '-') are left out.
+Fills the orange fields and the credit GL Account, adds 'Validación - Cifras Control', reads everything back and saves only if all files match."""
 
 import math
 import os
@@ -12,16 +10,16 @@ import time
 from datetime import datetime
 from decimal import Decimal
 
-# Layout helpers are reused from Create_Poliza_SAP so both modules agree on where the section starts and ends.
-from Consolidacion import GRUPOS, resolver_grupo
-from Create_Poliza_SAP import (
+from build_variations_sheet import GRUPOS, resolver_grupo
+# Layout helpers are shared with fill_sap_journal_columns so both modules agree on where the section starts and ends.
+from fill_sap_journal_columns import (
     ENTRADAS,
     XL_PASTE_VALUES,
     localizar_secciones,
     titulo_de,
 )
-from Comparativos import _campos, _nombre_libre, _nombres_de_tablas
-from Reservas_Manuales import _grupo_del_archivo as _canal_del_archivo
+from build_comparison_pivots import _campos, _nombre_libre, _nombres_de_tablas
+from paste_reserve_templates import _grupo_del_archivo as _canal_del_archivo
 from utils import abrir_excel as _abrir_excel
 from utils import cerrar_excel as _cerrar_excel
 from utils import error_de_excel as _error_de
@@ -72,13 +70,13 @@ ENCABEZADOS_DESTINO = (
     DEST_MONEDA, DEST_TIPO_DOC, DEST_CABECERA, DEST_REFERENCIA,
 )
 
-# Key (in Create_Poliza_SAP.COLUMNAS_POLIZA) of the layout column feeding each header; letters are never repeated here.
+# Key (in fill_sap_journal_columns.COLUMNAS_POLIZA) of the layout column feeding each header; letters are never repeated here.
 CLAVE_CUENTA = "cuenta"
 CLAVE_CONCEPTO = "concepto"
 # SAP takes two decimals only: Debit and Credit Amount come from REDONDEO (= ROUND(MXN, 2)); MXN is only compared.
 CLAVE_MONTO = "redondeo"
 CLAVE_COMPARACION = "mxn"
-# RESERVA ($) decides which rows are left out of the policy (key of Create_Poliza_SAP.ENTRADAS).
+# RESERVA ($) decides which rows are left out of the policy (key of fill_sap_journal_columns.ENTRADAS).
 CLAVE_RESERVA = "reserva"
 TRANSFERENCIAS = (
     {"origen": CLAVE_CUENTA,   "destino": DEST_CUENTA,
@@ -149,7 +147,6 @@ def _ref_hoja(nombre):
 
 
 def _misma_ruta(a, b):
-    """True when two paths point to the same file (Windows: case-insensitive)."""
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
@@ -207,7 +204,6 @@ def _cuenta_contrapartida(texto):
 
 
 def _claves_origen():
-    """Layout columns that feed the batch, in order, without repeats."""
     vistas = []
     for t in TRANSFERENCIAS:
         if t["origen"] not in vistas:
@@ -359,7 +355,6 @@ def _posiciones(secciones):
 
 
 def _filtrar(datos, conservar):
-    """The same dict keeping only the rows flagged in `conservar`."""
     return {
         clave: {
             "valores": [v for v, c in zip(d["valores"], conservar) if c],
@@ -403,7 +398,6 @@ def _omitir_redondeo_cero(datos):
 
 
 def _enumerar(celdas):
-    """First MAX_DETALLE cells, plus an ellipsis when there are more."""
     return ", ".join(celdas[:MAX_DETALLE]) + ("..." if len(celdas) > MAX_DETALLE else "")
 
 
@@ -514,7 +508,6 @@ def _avisos_omitidas(omitidas, redondeo, suma_omitida):
 
 
 def _texto_problemas(problemas, layouts):
-    """Readable message for the blocking problems found in the layouts."""
     total = sum(p["total"] for p in problemas)
     lineas = []
     for p in problemas:
@@ -774,7 +767,6 @@ def _verificar(ws_destino, columnas, bloques, datos, n):
 
 
 def _verificar_naranjas(ws_destino, columnas, desde, hasta, campos):
-    """Every orange field must read back as written on ALL rows (both blocks)."""
     n = hasta - desde + 1
     diferencias = []
     for destino, valor, _ in campos:
@@ -916,10 +908,8 @@ def _hoja_cifras(wb, ws_gl):
 
 
 def _crear_cifras_control(wb, ws_gl, columnas, fila_enc, bloques, datos, cuentas_credito, totales):
-    """Add 'Validación - Cifras Control': title + two PivotTables over the policy (by GL Account and by Assignment),
-    each read back against the rows that went up. NEVER raises: any failure removes the sheet and comes back as a
-    warning, because the policy itself is already verified and must not be lost to a cosmetic control sheet.
-    Returns (info, avisos); info is None when the sheet was not built."""
+    """Adds 'Validación - Cifras Control': a title + two PivotTables over the policy (by GL Account and by Assignment), each read back against the rows that went up.
+    NEVER raises: any failure removes the sheet and returns a warning (the policy is already verified and must not be lost to a control sheet). Returns (info, avisos); info is None if the sheet was not built."""
     nombre_hoja = None
     try:
         ws = _hoja_cifras(wb, ws_gl)
@@ -947,7 +937,7 @@ def _crear_cifras_control(wb, ws_gl, columnas, fila_enc, bloques, datos, cuentas
             ws.Columns("A:H").AutoFit()
         except Exception:
             pass
-        ws_gl.Activate()   # the policy stays the sheet that opens
+        ws_gl.Activate()
         return {"hoja": nombre_hoja, "pivotes": pivotes}, []
     except Exception as e:
         if nombre_hoja:
@@ -982,23 +972,19 @@ def _llenar_poliza(app, ruta_tmp, secciones, plan, datos, campos, avisos, update
         ws = _hoja_plantilla(wb)
         n = len(datos[CLAVE_MONTO]["valores"])
 
-        # --- Locate the template columns -----------------------------
         fila_encabezado, columnas = _localizar_destino(ws)
         bloques = _bloques(fila_encabezado, n)
         if LIMPIAR_ANTES:
             _limpiar_destino(ws, fila_encabezado, columnas)
 
-        # --- Paste ---------------------------------------------------
         update_status("✍️  Pegando valores en la plantilla (Débito y Crédito)...")
         _pegar_todo(app, ws, columnas, bloques, plan)
 
-        # --- Orange fields + credit GL Account -------------------------
         update_status("🟧 Llenando campos fijos y cuentas del bloque de crédito...")
         desde, hasta = bloques["debito"][0], bloques["credito"][1]
         _rellenar_naranjas(ws, columnas, desde, hasta, campos, avisos)
         cuentas_credito = _completar_cuentas(ws, columnas, desde, hasta, avisos)
 
-        # --- Read back and compare ------------------------------------
         update_status("🧮 Verificando lo escrito contra los Layouts...")
         diferencias, sumas, _ = _verificar(ws, columnas, bloques, datos, n)
         diferencias += _verificar_naranjas(ws, columnas, desde, hasta, campos)
@@ -1009,7 +995,7 @@ def _llenar_poliza(app, ruta_tmp, secciones, plan, datos, campos, avisos, update
                 + "\n".join(f"     • {d}" for d in diferencias)
             )
 
-        # --- Control sheet (never blocks the policy) -------------------
+        # Control sheet: never blocks the policy.
         update_status(f"📊 Armando '{HOJA_CIFRAS}' (dos tablas dinámicas)...")
         cuentas_por_fila = [_cuenta_contrapartida(v) for v in datos[CLAVE_CONCEPTO]["valores"]]
         cifras, avisos_cifras = _crear_cifras_control(
@@ -1099,10 +1085,10 @@ def _publicar(pares):
             _renombrar(tmp, actual)
             publicados.append((tmp, actual))
     except OSError as e:
-        atascados, sin_restaurar = [], []       # new files that stayed in place / old versions not put back
+        atascados, sin_restaurar = [], []
         for tmp, final in reversed(publicados):
             try:
-                _renombrar(final, tmp)          # back to temp; the caller deletes it
+                _renombrar(final, tmp)
             except OSError:
                 atascados.append(final)
         for respaldo, final in reversed(respaldos):
@@ -1153,16 +1139,12 @@ def generar_poliza_batch(
     mes=None,
     referencia=None,
 ):
-    """Fill the 'Póliza Carga Batch Creaciones' from the layouts ALREADY processed by generar_poliza_sap(): one layout
-    per channel (a missing one is warned, a repeated one is an error), split above MAX_LINEAS_POR_POLIZA lines. Inputs are
-    never modified; ruta_salida=None -> the first layout's folder. mes='M10-26' (None = current) sets dates and Period;
-    referencia=None -> user number. Returns the run's totals plus 'polizas': one dict per file (numero, total, ruta,
-    filas, lineas, blocks, totals, cuentas_credito, cifras_control). All files are published or none."""
+    """Fills the 'Póliza Carga Batch Creaciones' from the layouts ALREADY processed by generar_poliza_sap(): one layout per channel (a missing one is warned, a repeated one is an error), split above MAX_LINEAS_POR_POLIZA lines. Inputs are never modified; all files are published or none.
+    Params: ruta_salida=None -> first layout's folder; mes='M10-26' (None = current) sets dates and Period; referencia=None -> user number. Returns the run totals plus 'polizas' (one dict per file)."""
     def update_status(mensaje):
         if callback_status:
             callback_status(mensaje)
 
-    # --- Inputs ----------------------------------------------------------
     if isinstance(rutas_layout, (str, os.PathLike)):
         rutas_layout = [rutas_layout]
     rutas_layout = [os.fspath(r) for r in (rutas_layout or [])]
@@ -1187,7 +1169,6 @@ def generar_poliza_batch(
             f"'{os.path.splitext(ruta_plantilla)[1]}'."
         )
 
-    # Resolved before touching any file: a bad month key or user folder fails here.
     referencia = (referencia or "").strip() or referencia_de_usuario()
     campos = _campos_naranjas(mes, referencia)
 
@@ -1195,7 +1176,7 @@ def generar_poliza_batch(
         else os.path.dirname(os.path.abspath(rutas_layout[0]))
     os.makedirs(carpeta, exist_ok=True)
 
-    sello = datetime.today().strftime("%Y%m%d")   # one stamp for every file of this run
+    sello = datetime.today().strftime("%Y%m%d")
 
     temporales = []
     try:
@@ -1205,7 +1186,6 @@ def generar_poliza_batch(
             update_status("📂 Abriendo Excel...")
             app, pythoncom = _abrir_excel()
 
-            # --- Read every layout, one per channel -----------------------
             layouts = []
             for ruta in rutas_layout:
                 update_status(f"📂 Leyendo '{os.path.basename(ruta)}'...")
@@ -1220,7 +1200,6 @@ def generar_poliza_batch(
                     f"Si eso no es lo esperado, agrega sus templates en la tarjeta 1 y vuelve a correr el paso 3."
                 )
 
-            # --- Which rows go up, and are they valid? -------------------
             leidas = sum(s["filas"] for s in secciones)
             desglose = " + ".join(f"{lay['canal']} {sum(s['filas'] for s in lay['secciones']):,}" for lay in layouts)
             update_status(f"🔎 Revisando {leidas:,} renglones de {len(layouts)} canal(es) ({desglose})...")
@@ -1259,7 +1238,6 @@ def generar_poliza_batch(
                             + _advertencias_origen(datos) + _avisos_referencia(referencia))
             update_status(f"✂️  {n:,} renglón(es) van a la póliza; {omitidas_cuenta['total']:,} se dejan fuera (sin importe).")
 
-            # --- How many files? -----------------------------------------
             mascaras = _partir(conservar, MAX_LINEAS_POR_POLIZA // 2)
             total = len(mascaras)
             finales = [os.path.join(carpeta, _nombre_salida(ruta_plantilla, sello, k, total))
@@ -1272,7 +1250,6 @@ def generar_poliza_batch(
             if total > 1:
                 update_status(f"✂️  {2 * n:,} líneas superan las {MAX_LINEAS_POR_POLIZA:,}: salen {total} pólizas.")
 
-            # --- Build every file under a temporary name -----------------
             partes, polizas, avisos_partes = [], [], {}
             for numero, (mascara, ruta_final) in enumerate(zip(mascaras, finales), start=1):
                 prefijo = f"Póliza {numero} de {total}: " if total > 1 else ""
@@ -1301,7 +1278,6 @@ def generar_poliza_batch(
                 )
 
         finally:
-            # Layouts first (read-only, nothing to save), then Excel; each output is already closed.
             for wb in abiertos:
                 try:
                     wb.Close(SaveChanges=False)
@@ -1309,12 +1285,10 @@ def generar_poliza_batch(
                     pass
             _cerrar_excel(app, None, pythoncom)
 
-        # Excel is gone: rename the temp files, all together.
         update_status("📦 Dejando los archivos finales..." if total > 1 else "📦 Dejando el archivo final...")
         advertencias += _publicar(list(zip(temporales, finales)))
 
     finally:
-        # Whatever happened, no temp file stays behind.
         for ruta_tmp in temporales:
             if os.path.exists(ruta_tmp):
                 try:
@@ -1364,7 +1338,7 @@ def generar_poliza_batch(
     }
 
 
-# --- Standalone run: python Create_Poliza_Batch.py ---
+# --- Standalone run: python build_sap_batch_upload.py ---
 if __name__ == "__main__":
     print("=== Prueba de 'Póliza Carga Batch' (standalone) ===")
     entrada = input("Rutas de los Layouts YA procesados, uno por canal (separadas por ';'): ")

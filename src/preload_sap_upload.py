@@ -1,14 +1,12 @@
-"""RDA Pólizas D&A — Upload_SAP.py: opens the journal-upload transaction in SAP GUI and loads the 'Póliza Carga
-Batch' file that step 3 generated (recorded script Z_G_FIN_TRN_JOURN). It stops BEFORE executing (F8): for now
-the user reviews the screen and runs it by hand. win32com is imported inside the function, so this module
-imports cleanly on a machine without SAP GUI.
-"""
+"""RDA Pólizas D&A — opens the journal-upload transaction in SAP GUI and loads the 'Póliza Carga Batch' file that step 3 generated
+(recorded script Z_G_FIN_TRN_JOURN). It stops BEFORE executing (F8): for now the user reviews the screen and runs it by hand.
+win32com is only imported when needed, so the module also loads on machines without SAP GUI."""
 
 import os
 import time
 
 # One source of truth for the values the batch file was built with (Posting Company Code and Document Type).
-from Create_Poliza_Batch import SOCIEDAD, TIPO_DOC
+from build_sap_batch_upload import SOCIEDAD, TIPO_DOC
 
 TRANSACCION = "Z_G_FIN_TRN_JOURN"
 EXTENSIONES_BATCH = (".xlsx", ".xlsm")
@@ -159,8 +157,7 @@ def _sesion_sap(win32):
 
 # --- The recorded script ---
 def _cargar_en_sap(sesion, ruta, update_status):
-    """Run the recorded steps on `sesion` and return the status-bar text. Every field is read back, and
-    anything unexpected stops with a RuntimeError that names the step. F8 (execute) is NOT sent."""
+    """Runs the recorded SAP steps and returns the status-bar text; every field is read back and anything unexpected stops with a RuntimeError naming the step. F8 (execute) is NOT sent."""
     paso = "revisar la sesión de SAP"
     try:
         if _existe(sesion, ID_DIALOGO):
@@ -232,7 +229,6 @@ def _cargar_en_sap(sesion, ruta, update_status):
     except RuntimeError:
         raise
     except Exception as e:
-        # Typically a com_error: a component that does not exist or SAP closing under us.
         raise RuntimeError(
             f"SAP falló al {paso}:\n\n{e}\n\n{_estado_sap(sesion)}"
         ) from e
@@ -240,10 +236,8 @@ def _cargar_en_sap(sesion, ruta, update_status):
 
 # --- Main entry point ---
 def preparar_subida_sap(ruta_batch, callback_status=None):
-    """Open the upload transaction in the user's SAP session and load `ruta_batch` (the 'Póliza Carga
-    Batch' of step 3), filling company code, document type and the process option. Does NOT execute.
-    Returns: ruta, transaccion, sociedad, clase_documento, ejecutado (always False for now), aviso_sap.
-    Raises FileNotFoundError / ValueError (fixable input) or RuntimeError (SAP GUI / pywin32 problems)."""
+    """Opens the upload transaction in the user's SAP session and loads `ruta_batch` (the 'Póliza Carga Batch' of step 3), filling company code, document type and the process option. Does NOT execute.
+    Returns: ruta, transaccion, sociedad, clase_documento, ejecutado (always False for now), aviso_sap. Raises FileNotFoundError / ValueError (fixable input) or RuntimeError (SAP GUI / pywin32)."""
     def update_status(mensaje):
         if callback_status:
             callback_status(mensaje)
@@ -280,7 +274,7 @@ def preparar_subida_sap(ruta_batch, callback_status=None):
     }
 
 
-# --- Standalone run: python Upload_SAP.py ---
+# --- Standalone run: python preload_sap_upload.py ---
 if __name__ == "__main__":
     print("=== Prueba de la subida a SAP (standalone, sin F8) ===")
     archivo = input("Ruta de la Póliza Carga Batch ya generada (.xlsx): ").strip().strip('"')

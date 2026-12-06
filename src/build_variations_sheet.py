@@ -1,8 +1,7 @@
-"""RDA Pólizas D&A — Consolidación: builds the 'Variaciones' sheet (five blocks grouped by CHANNEL, the 'CT' of 'Base').
-Optionally pastes the 'RESERVAS MANUALES' templates into 'Base' first (Reservas_Manuales.py), in memory so the matrices see them.
-Amounts in B and D are VALUES summed in pandas; everything else is a LIVE FORMULA, like the hand-made sheet.
-Then hands the file to Comparativos.py for the PivotTables (needs Excel; optional, so a failure keeps the saved sheet).
-"""
+"""RDA Pólizas D&A — builds the 'Variaciones' sheet: five blocks, one per sales CHANNEL (the 'CT' column of 'Base').
+Optionally pastes the channel templates into 'Base' first (paste_reserve_templates.py), in memory so the matrices see them.
+Amounts in B and D are VALUES summed in pandas; everything else is a LIVE FORMULA, as in the hand-made sheet.
+Then hands the file to build_comparison_pivots.py for the PivotTables (needs Excel; if it fails, the saved sheet is kept)."""
 
 import math
 import os
@@ -23,24 +22,22 @@ from utils import carpeta_output_desde_input, claves_mes_actual_y_anterior, etiq
 HOJA_BASE        = "Base"
 HOJA_VARIACIONES = "Variaciones"
 
-# Columns read from 'Base'. Matched by NORMALISED name (trimmed, case-folded),
-# because the real file ships 'Importe ' with a trailing space.
+# Matched by NORMALISED name (trimmed, case-folded): the real file has 'Importe ' with a trailing space.
 COL_MES       = "Mes"
 COL_AGRUPADOR = "Agrupador"
 COL_IMPORTE   = "Importe"
-# Channel of each row = the column the five blocks are grouped by: 'CT' (ECOMM/HD/...), not 'Canal Venta' (the CANAL cell as it came).
+# Channel of each row = 'CT' (ECOMM/HD/...), NOT 'Canal Venta' (the raw CANAL cell).
 COL_CANAL     = "CT"
-# Read only to notice rows of an OLDER paste (channel in 'Canal Venta', 'CT' blank).
+# Read only to spot rows of an OLDER paste (channel in 'Canal Venta', 'CT' blank).
 COL_CANAL_VENTA = "Canal Venta"
 
-# The 'Base' header row is detected by content (padding rows above it have changed); this is the fallback.
+# Header row of 'Base' is found by its content (padding rows above it have changed); this is only the fallback.
 FILA_ENCABEZADO_BASE_DEFAULT = 7
 
 
 # --- The five blocks ---
-# Grouped by CHANNEL ('CT' of 'Base'), also the title of each 'RESERVAS MANUALES <CANAL>' template; this is the whole
-# configuration point. titulo: block title in 'Variaciones'. canal: name written into 'CT' on paste.
-# canales: every spelling that belongs to the block, matched by words (accent/case/plural-insensitive, see resolver_grupo).
+# One block per CHANNEL ('CT' of 'Base'), also the title of each 'RESERVAS MANUALES <CANAL>' template: the ONE place to configure channels.
+# titulo = block title in 'Variaciones'; canal = value written to 'CT' on paste; canales = every accepted spelling (see resolver_grupo).
 GRUPOS = [
     {"titulo": "Smkt Regionales", "canal": "REGIONALES", "canales": ["REGIONALES"]},
     {"titulo": "Proximity",       "canal": "PROXIMITY",  "canales": ["PROXIMITY"]},
@@ -51,7 +48,7 @@ GRUPOS = [
 
 
 # --- Concept catalogue (row labels of every matrix) ---
-# The stakeholder's fixed list; it does NOT match 'Agrupador' word for word, so emparejar_concepto() matches them. Row order follows it.
+# The stakeholder's fixed list (row order follows it). It does not match 'Agrupador' word for word: emparejar_concepto() links them.
 CONCEPTOS_VARIACIONES = [
     "RENTA DE ESPACIOS",
     "DESCUENTO LOGÍSTICO",
@@ -66,19 +63,17 @@ CONCEPTOS_VARIACIONES = [
     "DIFERENCIA EN PRECIO",
 ]
 
-# Words carrying no meaning for matching ('RENTA DE ESPACIOS' vs 'RENTAS DE
-# ESPACIO' must match; 'DE' must not be what makes them match).
+# Filler words ignored when matching: 'RENTA DE ESPACIOS' must equal 'RENTAS DE ESPACIO'.
 PALABRAS_VACIAS = {"DE", "DEL", "LA", "LAS", "EL", "LOS", "Y", "POR", "EN",
                    "A", "AL", "CON", "PARA"}
 
-# Similarity threshold for the THIRD pass only (typos). The only true match reaching it scores 0.95 and the best false
-# candidate ('DESCUENTO DE LÍNEA' vs 'DESCUENTO FIJO') 0.72, so 0.86 sits in the gap; lower it and 'DESCUENTO ...' concepts collide.
+# Similarity needed in the THIRD pass only (typos): the only true match reaching it scores 0.95, the best false one 0.72, so 0.86 sits in the gap.
 UMBRAL_SIMILITUD = 0.86
 
-# An 'Agrupador' matching nothing becomes its own bottom row (raw name) and is reported in 'conceptos_no_mapeados': no money leaves a Grand Total.
+# An 'Agrupador' matching no concept gets its own bottom row and is reported, so no money drops out of a Grand Total.
 AGREGAR_NO_MAPEADOS = True
 
-# False (the stakeholder's call) prints only concepts with activity in the block; True prints all 11 so the five blocks line up.
+# False (stakeholder's call): print only concepts with activity; True: print all 11 so the five blocks line up.
 MOSTRAR_CONCEPTOS_SIN_MOVIMIENTO = False
 
 
@@ -92,20 +87,19 @@ COL_BW       = 6   # F
 COL_VAR      = 7   # G
 COL_INDEX    = 8   # H
 
-FILA_INICIAL   = 1   # first block starts here
-FILAS_ENTRE_BLOQUES = 1   # blank rows between one block's total and the next
+FILA_INICIAL   = 1
+FILAS_ENTRE_BLOQUES = 1
 
 ANCHOS_COLUMNA = {
     "A": 31.33, "B": 14.55, "C": 2.66, "D": 14.55,
     "E": 7.44,  "F": 14.55, "G": 11.55, "H": 8.0,
 }
 
-# Add the variance / index formulas to the 'Grand Total' row too. The hand-made
-# sheet leaves G and H empty on that row; set to False to match it exactly.
+# Also add the variance / index formulas to the 'Grand Total' row (the hand-made sheet leaves G and H empty there; False = match it).
 TOTAL_INCLUYE_VARIACION = True
 
 # --- 'Cifra Control' under the last block ---
-# Σ RESERVA ($) of the layouts ('Monto Layouts') vs Σ 'Grand Total' of the five blocks ('Monto RDA'); 'Var' lights up.
+# Compares Σ RESERVA ($) of the layouts ('Monto Layouts') with Σ 'Grand Total' of the five blocks ('Monto RDA'); 'Var' turns green when they match.
 TEXTO_SIN_DATO = "n/d"               # shown when the layouts could not be read: never a false green
 TOLERANCIA_CIFRA_CONTROL = 0.0       # |Var| <= this is green; 0 = the stakeholder's "the variation is zero"
 FILAS_ANTES_CIFRA_CONTROL = 2        # blank rows between the last 'Grand Total' and 'Cifra Control' (as in the template)
@@ -116,8 +110,8 @@ CONSTRUIR_COMPARATIVOS = True
 
 
 # --- Styles — lifted from the stakeholder's sheet (theme colours resolved to RGB) ---
-GRIS_CREACIONES = "BFBFBF"   # 'Creaciones 2026' banner
-AZUL_TITULO     = "DCE6F2"   # group title
+GRIS_CREACIONES = "BFBFBF"
+AZUL_TITULO     = "DCE6F2"
 TEAL_HEADER     = "31859C"   # headers 'Concepto' and previous month  (A, B)
 VERDE_HEADER    = "00B050"   # headers current month, '%', 'B/W'      (D, E, F)
 NARANJA_HEADER  = "E46C0A"   # headers '% VS <mes>' and 'INDEX'       (G, H)
@@ -153,7 +147,7 @@ def _es_nulo(valor):
     try:
         return bool(pd.isna(valor))
     except (TypeError, ValueError):
-        return False   # not a scalar (cannot happen for a cell value)
+        return False
 
 
 def _normalizar(texto):
@@ -230,7 +224,6 @@ def _resolver_columna(df, nombre):
 
 # --- Matching 'Agrupador' -> catalogue concept ---
 def _sin_acentos(texto):
-    """'DESCUENTO LOGÍSTICO' -> 'DESCUENTO LOGISTICO'."""
     return (
         unicodedata.normalize("NFKD", str(texto))
         .encode("ascii", "ignore")
@@ -255,7 +248,6 @@ def _singular(palabra):
 
 
 def _tokens_significativos(texto):
-    """Set of meaningful, de-pluralised words of a label."""
     return {
         _singular(p)
         for p in _canonico(texto).split()
@@ -264,10 +256,9 @@ def _tokens_significativos(texto):
 
 
 def emparejar_concepto(agrupador, catalogo=None, umbral=None):
-    """Match one 'Agrupador' against the catalogue in three passes, strictest first: (concepto|None, regla, score).
-    1 'exacto': identical once canonicalised. 2 'tokens': every meaningful word of one label is in the other (keeps
-    the four 'DESCUENTO ...' concepts apart). 3 'fuzzy': similarity above `umbral`, for typos only.
-    Unmatched rows return (None, 'sin match', best score) and stay under their raw name."""
+    """Matches one 'Agrupador' to the catalogue in 3 passes, strictest first: (concepto | None, rule, score).
+    1 'exacto' = identical once cleaned; 2 'tokens' = all meaningful words of one label are in the other; 3 'fuzzy' = similar enough (typos only).
+    No match -> (None, 'sin match', best score) and the row keeps its raw name."""
     catalogo = catalogo if catalogo is not None else CONCEPTOS_VARIACIONES
     umbral   = umbral if umbral is not None else UMBRAL_SIMILITUD
 
@@ -276,12 +267,10 @@ def emparejar_concepto(agrupador, catalogo=None, umbral=None):
     if not canon_agr:
         return None, "vacío", 0.0
 
-    # --- 1. exact -----------------------------------------------------
     for concepto in catalogo:
         if _canonico(concepto) == canon_agr:
             return concepto, "exacto", 1.0
 
-    # --- 2. token containment (the most specific candidate wins; ties fall back to fuzzy) ---
     candidatos = []
     for concepto in catalogo:
         tokens_con = _tokens_significativos(concepto)
@@ -295,7 +284,6 @@ def emparejar_concepto(agrupador, catalogo=None, umbral=None):
         comunes, similitud, concepto = max(candidatos)
         return concepto, "tokens", round(similitud, 3)
 
-    # --- 3. fuzzy (typos) ---------------------------------------------
     mejor, mejor_score = None, 0.0
     for concepto in catalogo:
         score = SequenceMatcher(None, _canonico(concepto), canon_agr).ratio()
@@ -357,9 +345,8 @@ def asignar_grupos(df, grupos=None):
 
 # --- Reading 'Base' ---
 def leer_base(ruta_libro):
-    """Read 'Base' into a tidy DataFrame: '_nfila' (sheet row), '_mes', '_agrupador', '_importe', '_canal' ('CT')
-    and '_canal_venta' ('' without that column). Returns (df, fila_encabezado, ultima_fila), where ultima_fila is
-    the last row holding ANY value: Reservas_Manuales pastes below it and refuses to paste under a footer."""
+    """Reads 'Base' into a tidy DataFrame (_nfila, _mes, _agrupador, _importe, _canal, _canal_venta). Returns (df, header row, last row);
+    the last row is the last one holding ANY value: the paste goes below it and refuses to paste under a footer."""
     if not os.path.exists(ruta_libro):
         raise FileNotFoundError(f"Archivo no encontrado: {ruta_libro}")
 
@@ -387,7 +374,6 @@ def leer_base(ruta_libro):
         str(h) if h is not None else f"_sin_nombre_{i}"
         for i, h in enumerate(filas[0])
     ]
-    # Last row holding any value, found BEFORE any filtering, from the raw rows.
     ultima_fila = fila_encabezado
     for desplazamiento in range(len(filas) - 1, 0, -1):
         if any(v is not None and str(v).strip() != "" for v in filas[desplazamiento]):
@@ -396,7 +382,6 @@ def leer_base(ruta_libro):
 
     df = pd.DataFrame(filas[1:], columns=encabezados)
     df = df.dropna(how="all")
-    # dropna keeps the 0..n-1 index labels, so a label maps straight back to the sheet row ('_nfila'; '_fila' is taken).
     df["_nfila"] = df.index + fila_encabezado + 1
 
     c_mes  = _resolver_columna(df, COL_MES)
@@ -408,14 +393,12 @@ def leer_base(ruta_libro):
     df["_agrupador"]  = df[c_agr].map(lambda v: "" if _es_nulo(v) else str(v).strip())
     df["_importe"]    = df[c_imp].map(_parse_importe)
     df["_canal"]      = df[c_can].map(_normalizar)
-    # Not used for grouping any more: only so the paste can spot rows of an older
-    # paste (channel in 'Canal Venta', 'CT' still blank) before it doubles them.
+    # _canal_venta is read only so the paste can spot rows of an older paste (channel in 'Canal Venta', 'CT' blank).
     try:
         df["_canal_venta"] = df[_resolver_columna(df, COL_CANAL_VENTA)].map(_normalizar)
     except ValueError:
         df["_canal_venta"] = ""
 
-    # Rows with no month or no concept cannot land in any matrix.
     df = df[(df["_mes"] != "") & (df["_agrupador"] != "")]
 
     return df, fila_encabezado, ultima_fila
@@ -424,24 +407,20 @@ def leer_base(ruta_libro):
 # --- Calculation ---
 def calcular_matrices(df, clave_anterior, clave_actual, grupos=None,
                       catalogo=None, umbral=None):
-    """Build the data behind the five blocks: every 'Agrupador' is matched ONCE for the whole file (so blocks agree), then per
-    group its channel's rows and the two months are summed by concept. Catalogue order, only concepts with activity
-    (MOSTRAR_CONCEPTOS_SIN_MOVIMIENTO flips it); unmatched ones are appended under their raw name so a Grand Total is
-    the group's real total. Returns (matrices, mapeo, reporte)."""
+    """Data behind the five blocks. Every 'Agrupador' is matched ONCE for the whole file (so blocks agree), then each channel's two months are summed by concept.
+    Catalogue order, only concepts with activity (MOSTRAR_CONCEPTOS_SIN_MOVIMIENTO flips it); unmatched ones are appended under their raw name so a Grand Total is the real total.
+    Returns (matrices, mapeo, reporte)."""
     grupos   = grupos if grupos is not None else GRUPOS
     catalogo = catalogo if catalogo is not None else CONCEPTOS_VARIACIONES
 
     mapeo, reporte = construir_mapeo_conceptos(df["_agrupador"], catalogo, umbral)
 
-    # '_grupo' is normally added by the caller (it also needs it for the
-    # unassigned-channel report); resolve it here only if it is missing.
     if "_grupo" not in df.columns:
         df = asignar_grupos(df, grupos)
     else:
         df = df.copy()
     df["_concepto"] = df["_agrupador"].map(mapeo)
 
-    # Row label: catalogue concept when matched, else the first spelling seen of its canonical form (no split rows).
     representantes, etiquetas = {}, {}
     for agrupador, concepto in mapeo.items():
         if concepto is not None:
@@ -459,7 +438,6 @@ def calcular_matrices(df, clave_anterior, clave_actual, grupos=None,
             & df["_mes"].isin([clave_anterior, clave_actual])
         ]
 
-        # Sum once, then read the two months out of the result.
         if sub.empty:
             sumas = {}
         else:
@@ -468,12 +446,10 @@ def calcular_matrices(df, clave_anterior, clave_actual, grupos=None,
 
         con_movimiento = {fila for fila, _ in sumas}
 
-        # Catalogue rows first, in catalogue order...
         conceptos = [
             c for c in catalogo
             if MOSTRAR_CONCEPTOS_SIN_MOVIMIENTO or c in con_movimiento
         ]
-        # ...then anything that matched nothing, in order of appearance.
         if AGREGAR_NO_MAPEADOS:
             conceptos += [
                 fila for fila in dict.fromkeys(
@@ -511,17 +487,14 @@ def _escribir_bloque(ws, fila, matriz, clave_anterior, clave_actual, anio):
     n          = len(matriz["conceptos"])
     f_total    = f_primera + n
 
-    # --- 'Creaciones <año>' banner -----------------------------------
     celda = ws.cell(row=f_banner, column=COL_CONCEPTO, value=f"Creaciones {anio}")
     celda.fill = _relleno(GRIS_CREACIONES)
     celda.font = _NEGRO_NEGRITA
 
-    # --- Group title --------------------------------------------------
     celda = ws.cell(row=f_titulo, column=COL_CONCEPTO, value=matriz["titulo"])
     celda.fill = _relleno(AZUL_TITULO)
     celda.font = _NEGRO_NEGRITA
 
-    # --- Header row ---------------------------------------------------
     encabezados = [
         (COL_CONCEPTO, "Concepto",                 TEAL_HEADER,    None),
         (COL_MES_ANT,  clave_anterior,             TEAL_HEADER,    CONTABLE_2),
@@ -539,7 +512,6 @@ def _escribir_bloque(ws, fila, matriz, clave_anterior, clave_actual, anio):
         if formato:
             celda.number_format = formato
 
-    # --- Body ---------------------------------------------------------
     letra_ant, letra_act = get_column_letter(COL_MES_ANT), get_column_letter(COL_MES_ACT)
     letra_bw = get_column_letter(COL_BW)
 
@@ -576,7 +548,6 @@ def _escribir_bloque(ws, fila, matriz, clave_anterior, clave_actual, anio):
                     value=f"=IFERROR(((-{letra_bw}{f}/{letra_ant}{f}*100)+100),0)")
         c.font, c.number_format, c.alignment = _NEGRO_NORMAL, CONTABLE_1, _CENTRADO
 
-    # --- 'Grand Total' row --------------------------------------------
     c = ws.cell(row=f_total, column=COL_CONCEPTO, value="Grand Total")
     c.font, c.number_format, c.border = _NEGRO_NEGRITA, CONTABLE_2, _BORDE_TOTAL_CONCEPTO
 
@@ -599,7 +570,6 @@ def _escribir_bloque(ws, fila, matriz, clave_anterior, clave_actual, anio):
             if columna in (COL_PCT, COL_VAR, COL_INDEX):
                 c.alignment = _CENTRADO
     else:
-        # Empty group: leave the total row visible at zero so the block does not look missing.
         for columna in (COL_MES_ANT, COL_MES_ACT, COL_BW):
             c = ws.cell(row=f_total, column=columna, value=0)
             c.font, c.number_format, c.border = _NEGRO_NEGRITA, CONTABLE_2, _BORDE_TOTAL
@@ -627,7 +597,7 @@ def calcular_cifra_control(matrices, archivos, clave_actual, grupos=None, motivo
 
     por_canal = []
     for indice, rda_bloque in enumerate(rda_por_bloque):
-        layouts_bloque = layouts_por_grupo.get(indice)      # None = no template of this channel
+        layouts_bloque = layouts_por_grupo.get(indice)
         por_canal.append({
             "canal":    grupos[indice]["canal"],
             "layouts":  None if layouts_bloque is None else round(layouts_bloque, 2),
@@ -686,7 +656,7 @@ def verificar_cifra_control(ruta, control):
         ws = wb[HOJA_VARIACIONES]
         leido = {}
         for clave in ("layouts", "rda", "var"):
-            fila = int(celdas[clave][1:])        # always column A
+            fila = int(celdas[clave][1:])
             leido[clave] = next(ws.iter_rows(min_row=fila, max_row=fila, min_col=1, max_col=1,
                                              values_only=True))[0]
     finally:
@@ -748,12 +718,8 @@ def construir_variaciones(
     templates=None,
     layouts_control=None,
 ):
-    """Build 'Variaciones', optionally pasting the 'RESERVAS MANUALES' `templates` into 'Base' first (None/empty = plain
-    consolidation; if any template fails validation nothing is written). `mes`: None = current month, 'M07-26' re-runs a past one.
-    Writes a COPY unless sobrescribir_original; `con_comparativos` None -> CONSTRUIR_COMPARATIVOS; `grupos` overrides GRUPOS (tests).
-    `layouts_control`: template paths read (read-only) ONLY for the 'Cifra Control' when `templates` is empty (already pasted).
-    Returns a dict: ruta, mes_anterior, mes_actual, filas_base, bloques, totales... ('pegado': paste summary or None,
-    'cifra_control': Σ layouts vs Σ RDA)."""
+    """Builds 'Variaciones', optionally pasting `templates` into 'Base' first (nothing is written if a template fails validation). `mes`: None = current month, 'M07-26' re-runs a past one. Writes a COPY unless `sobrescribir_original`.
+    Returns a dict: ruta, months, filas_base, blocks, totals, 'pegado' (paste summary or None) and 'cifra_control' (layouts vs RDA)."""
     def update_status(mensaje):
         if callback_status:
             callback_status(mensaje)
@@ -762,7 +728,6 @@ def construir_variaciones(
         con_comparativos = CONSTRUIR_COMPARATIVOS
 
     if templates and sobrescribir_original:
-        # A failed paste cannot be rolled back in the user's own file, so it only ever runs against a COPY.
         raise ValueError(
             "Pegar los templates de Reservas Manuales sólo se permite sobre una "
             "COPIA (sobrescribir_original=False)."
@@ -777,12 +742,9 @@ def construir_variaciones(
     update_status(f"📄 Leyendo la pestaña '{HOJA_BASE}'...")
     df, fila_encabezado, ultima_fila = leer_base(ruta_libro)
 
-    # --- Optional: plan the paste of the templates ---
-    # Planned and validated COMPLETELY before anything is written; applied to the in-memory DataFrame here and to the copy below.
-    # Imported HERE because Reservas_Manuales imports this module (a top-level import is circular; PyInstaller needs --hidden-import).
     plan = None
     if templates:
-        from Reservas_Manuales import aplicar_plan_a_df, planificar_pegado
+        from paste_reserve_templates import aplicar_plan_a_df, planificar_pegado
 
         update_status(f"📥 Revisando {len(templates)} template(s) de Reservas Manuales...")
         plan = planificar_pegado(
@@ -797,7 +759,6 @@ def construir_variaciones(
     update_status("🧮 Calculando las cinco matrices...")
     matrices, mapeo, reporte = calcular_matrices(df, clave_anterior, clave_actual, grupos)
 
-    # Money whose channel belongs to no block would silently miss every matrix: report it with its amount.
     huerfanas = df[(df["_grupo"] == -1) & df["_mes"].isin([clave_anterior, clave_actual])]
     canales_sin_bloque = [
         f"{canal or '(vacío)'} — {int(n)} fila(s), Σ {suma:,.2f}"
@@ -811,24 +772,19 @@ def construir_variaciones(
             f"catálogo y salen con su nombre original: {', '.join(no_mapeados)}"
         )
 
-    # --- Cifra Control: Σ RESERVA ($) of the layouts vs what the RDA gives ---
-    # With a paste the plan already read the templates; otherwise they are read here, read-only. An unreadable
-    # layout never aborts the consolidation: the control shows 'n/d' (amber) and says why.
     archivos_control, motivo_control = None, None
     if plan:
         archivos_control = plan["archivos"]
     elif layouts_control:
-        from Reservas_Manuales import leer_layouts_control
+        from paste_reserve_templates import leer_layouts_control
 
         try:
             archivos_control = leer_layouts_control(layouts_control, clave_actual, grupos)
         except Exception as e:
-            # Deliberately broad: the control is secondary, so whatever goes wrong reading the layouts must not sink the consolidation.
             motivo_control = f"No se pudieron leer los layouts: {e}"
             update_status(f"⚠️ Cifra Control sin layouts. {motivo_control}")
     control = calcular_cifra_control(matrices, archivos_control, clave_actual, grupos, motivo_control)
 
-    # --- Where the result goes ----------------------------------------
     if sobrescribir_original:
         ruta_final = ruta_libro
     else:
@@ -845,7 +801,7 @@ def construir_variaciones(
         try:
             info_escritura = None
             if plan:
-                from Reservas_Manuales import aplicar_plan_a_libro
+                from paste_reserve_templates import aplicar_plan_a_libro
 
                 update_status(f"📥 Pegando los templates en la pestaña '{HOJA_BASE}'...")
                 info_escritura = aplicar_plan_a_libro(wb, plan)
@@ -859,14 +815,12 @@ def construir_variaciones(
         verificar_cifra_control(ruta_final, control)
 
         if plan:
-            # Re-open what is ON DISK and compare it cell by cell: a paste that looked fine in memory must not reach the stakeholder.
-            from Reservas_Manuales import resumir_pegado, verificar_pegado
+            from paste_reserve_templates import resumir_pegado, verificar_pegado
 
             update_status("🔎 Verificando lo pegado contra los templates...")
             verificar_pegado(ruta_final, plan, info_escritura)
             pegado = resumir_pegado(plan, info_escritura)
     except Exception:
-        # The copy in 'Output' would look like a real result: remove it (the original was never touched).
         if not sobrescribir_original:
             try:
                 os.remove(ruta_final)
@@ -874,13 +828,10 @@ def construir_variaciones(
                 pass
         raise
 
-    # --- Optional second pass: the two PivotTable sheets ---
-    # Runs AFTER openpyxl has saved and closed: it cannot round-trip a brand new pivot cache.
     comparativos, comparativos_error = None, None
     if con_comparativos:
         try:
-            # Imported HERE so this module still imports on a machine with no Excel / pywin32.
-            from Comparativos import construir_comparativos
+            from build_comparison_pivots import construir_comparativos
 
             comparativos = construir_comparativos(
                 ruta_final, mes=mes, callback_status=callback_status,
@@ -912,22 +863,17 @@ def construir_variaciones(
         "conceptos_por_bloque": {m["titulo"]: len(m["conceptos"]) for m in matrices},
         "total_anterior":   round(sum(m["total_anterior"] for m in matrices), 2),
         "total_actual":     round(sum(m["total_actual"] for m in matrices), 2),
-        # Audit trail of the Agrupador -> Concepto matching, so a wrong match is visible.
         "mapeo_conceptos":  reporte,
         "conceptos_no_mapeados": no_mapeados,
-        # PivotTable pass summary (None if skipped) and the reason it did not run, if it failed.
         "comparativos":         comparativos,
         "comparativos_error":   comparativos_error,
-        # Channels of the two months that belong to no block: their money is NOT in any matrix.
         "canales_sin_bloque":   canales_sin_bloque,
-        # Summary of the template paste (None when no templates were chosen).
         "pegado":               pegado,
-        # Σ layouts vs Σ RDA: layouts/rda/var/cuadra (True/False, None = no data)/por_canal/motivo/celdas.
         "cifra_control":        control,
     }
 
 
-# --- Standalone run: python Consolidacion.py ---
+# --- Standalone run: python build_variations_sheet.py ---
 if __name__ == "__main__":
     print("=== Prueba de consolidación 'Variaciones' (standalone) ===")
     ruta = input("Ruta del archivo de Reservas (.xlsx): ").strip().strip('"')

@@ -1,7 +1,5 @@
-r"""Builds the RDA Pólizas D&A executable and the .zip handed to the stakeholders. Run it on Windows WITH THE VIRTUAL
-ENVIRONMENT ACTIVE (.venv\Scripts\activate, then python build_exe.py): PyInstaller packs what the running interpreter
-can import, so a clean venv keeps the folder small.
-"""
+r"""Builds the RDA Pólizas D&A executable and the .zip handed to the stakeholders.
+Run it on Windows with the project's virtual environment active (.venv\Scripts\activate, then python build_exe.py) so only what the app needs gets packed."""
 
 import importlib
 import os
@@ -9,8 +7,7 @@ import shutil
 import subprocess
 import sys
 
-# --onedir -> dist/<NOMBRE_APP>/<NOMBRE_APP>.exe (folder: .exe + _internal/): starts faster than --onefile, trips
-# corporate antivirus less, and config.json stays next to the .exe.
+# One folder (.exe + _internal/) instead of one file: starts faster, trips antivirus less, and config.json stays beside the .exe.
 NOMBRE_APP = "RDA_Polizas_DA"
 
 # Optional icon (.ico), used only if the file exists.
@@ -18,20 +15,19 @@ ICONO = os.path.join("assets", "logo_rda.ico")
 
 ARCHIVOS_REQUERIDOS = [
     "main.py",
-    "interfaz_GUI.py",
+    "GUI_frontend.py",
     "controller.py",
-    "Consolidacion.py",
-    "Comparativos.py",
-    "Reservas_Manuales.py",
-    "Create_Poliza_SAP.py",
-    "Create_Poliza_Batch.py",
-    "Upload_SAP.py",
-    "send_emails.py",
+    "build_variations_sheet.py",
+    "build_comparison_pivots.py",
+    "paste_reserve_templates.py",
+    "fill_sap_journal_columns.py",
+    "build_sap_batch_upload.py",
+    "preload_sap_upload.py",
+    "email_channel_variations.py",
     "utils.py",
 ]
 
-# (import name, pip name) of what the executable cannot work without. Pillow is here because openpyxl SILENTLY drops
-# the images of every workbook it re-saves when Pillow is missing.
+# (import name, pip name) the .exe cannot work without. Pillow matters: without it openpyxl silently drops images on re-save.
 DEPENDENCIAS = (
     ("pandas", "pandas"),
     ("openpyxl", "openpyxl"),
@@ -39,12 +35,11 @@ DEPENDENCIAS = (
     ("PIL.Image", "Pillow"),
 )
 
-# Modules PyInstaller does not detect on its own (imported inside functions, or loaded by pywin32 at run time:
-# win32timezone is needed as soon as Excel hands back a date).
+# Modules PyInstaller cannot detect on its own: imported inside functions, or loaded by pywin32 at run time (win32timezone is needed once Excel returns a date).
 IMPORTS_OCULTOS = [
     "openpyxl", "openpyxl.cell._writer", "openpyxl.formula.translate", "pandas", "PIL.Image",
     "win32com", "win32com.client", "pythoncom", "pywintypes", "win32timezone",
-    "Comparativos", "Reservas_Manuales",
+    "build_comparison_pivots", "paste_reserve_templates",
 ]
 
 # Heavy libraries the app never imports (they sneak in from a non-clean environment). PIL is NOT here on purpose.
@@ -57,12 +52,10 @@ MODULOS_EXCLUIDOS = [
 
 
 def ruta_ejecutable():
-    """Where PyInstaller leaves the .exe (to check the build really produced it)."""
     return os.path.join("dist", NOMBRE_APP, f"{NOMBRE_APP}.exe")
 
 
 def _tamano_mb(ruta):
-    """Size in MB of a file, or of a whole folder."""
     if os.path.isfile(ruta):
         total = os.path.getsize(ruta)
     else:
@@ -75,7 +68,6 @@ def _tamano_mb(ruta):
 
 
 def check_source_files():
-    """Check that every required source file exists."""
     print("🔍 Verificando archivos fuente...")
     todos_ok = True
     for archivo in ARCHIVOS_REQUERIDOS:
@@ -113,7 +105,6 @@ def check_dependencias():
 
 
 def install_pyinstaller():
-    """Install PyInstaller if it is not available. False if that fails."""
     try:
         import PyInstaller  # noqa: F401
         print("✅ PyInstaller ya está instalado")
@@ -130,7 +121,6 @@ def install_pyinstaller():
 
 
 def comando_pyinstaller():
-    """The PyInstaller command line."""
     # As a MODULE of THIS interpreter (sys.executable), never the 'pyinstaller' on PATH: that one
     # could be the global Python's and would bundle its whole site-packages.
     cmd = [

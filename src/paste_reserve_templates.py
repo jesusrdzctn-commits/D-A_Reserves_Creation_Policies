@@ -1,8 +1,6 @@
-"""RDA Pólizas D&A — Reservas_Manuales: pastes the five 'RESERVAS MANUALES <CANAL> <MES>' templates (both tabs:
-'Reservas Manuales' required, 'Reservas Rentas' optional) into 'Base' of a COPY of the Reservas workbook.
-The channel comes from the template TITLE (-> 'CT'); re-pasting a (month, channel) REPLACES its rows.
-Validates everything first, rejects templates of another month and verifies the paste on disk.
-"""
+"""RDA Pólizas D&A — pastes the five 'RESERVAS MANUALES <CANAL> <MES>' templates (tab 'Reservas Manuales' required, 'Reservas Rentas' optional)
+into 'Base' of a COPY of the Reservas workbook. The channel comes from the template TITLE (-> 'CT'); pasting a (month, channel) again REPLACES its rows.
+Validates everything first, rejects templates of another month and re-reads the saved file to verify the paste."""
 
 import math
 import os
@@ -19,9 +17,8 @@ from openpyxl.utils import get_column_letter
 from openpyxl.utils.cell import range_boundaries
 from openpyxl.utils.datetime import from_excel
 
-# Consolidacion imports THIS module lazily (inside construir_variaciones), so this top-level import is not circular;
-# run as a script, Consolidacion loads twice (as __main__ and 'Consolidacion'), which is harmless.
-from Consolidacion import (
+# build_variations_sheet imports this module lazily (inside construir_variaciones), so this top-level import is not circular.
+from build_variations_sheet import (
     COL_CANAL,
     GRUPOS,
     HOJA_BASE,
@@ -50,8 +47,7 @@ HOJA_TEMPLATE = "Reservas Manuales"
 # Second tab (optional): same columns, pasted into the same 'Base'.
 HOJA_RENTAS = "Reservas Rentas"
 
-# (column of 'Base', column of the template). ORDER = order of the summary. The file's channel goes to
-# 'CT' (COL_BASE_CANAL below), which has no template column, so it is not listed.
+# (Base column, template column), in summary order. 'CT' (the file's channel) has no template column, so it is not listed.
 MAPEO_COLUMNAS = (
     ("Mes",                         "MES"),
     ("Cadena",                      "CLIENTE"),
@@ -66,8 +62,7 @@ MAPEO_COLUMNAS = (
     ("Término Vigencia",            "FIN"),
 )
 
-# 'Base' column that receives the CHANNEL OF THE FILE (read from the template TITLE, never a cell);
-# the 'Variaciones' blocks are grouped by it (Consolidacion.COL_CANAL).
+# 'Base' column that receives the CHANNEL OF THE FILE (read from the template TITLE, never a cell); the 'Variaciones' blocks are grouped by it.
 COL_BASE_CANAL = COL_CANAL
 
 # Template columns a data row cannot do without. Anything else may be blank.
@@ -355,8 +350,7 @@ def _grupo_del_archivo(titulos, nombre, grupos):
 
 
 def _leer_hoja(ws, etiqueta, fila_enc, columnas, canal, indice_grupo, grupos):
-    """Read the data rows of ONE tab. Never raises for a bad cell: every problem comes back in 'errores'
-    (prefixed with the tab name) so all tabs of all files are reported together.
+    """Reads the data rows of ONE tab. Never raises for a bad cell: every problem is returned in 'errores' (prefixed with the tab) so all tabs of all files are reported together.
     'CT' holds the channel of the FILE, not a cell."""
     col = {tpl: columnas[norm_texto(tpl)] for _, tpl in MAPEO_COLUMNAS}
     ancho = max(col.values())
@@ -364,7 +358,7 @@ def _leer_hoja(ws, etiqueta, fila_enc, columnas, canal, indice_grupo, grupos):
 
     filas, errores = [], []
     ocultas, meses_vistos, avisos_fecha = [], {}, []
-    reserva_vacia = []           # [(celda, how it is empty, may be an uncalculated formula)]
+    reserva_vacia = []
 
     for n, valores in enumerate(
         ws.iter_rows(min_row=fila_enc + 1, max_col=ancho, values_only=True),
@@ -372,7 +366,7 @@ def _leer_hoja(ws, etiqueta, fila_enc, columnas, canal, indice_grupo, grupos):
     ):
         leidos = {tpl: valores[idx - 1] for tpl, idx in col.items()}
         if all(_es_vacio(v) for v in leidos.values()):
-            continue  # a really empty row
+            continue
 
         # A row with no amount moves no money: skipped and reported by cell, whatever else it lacks.
         reserva = leidos["RESERVA ($)"]
@@ -388,7 +382,6 @@ def _leer_hoja(ws, etiqueta, fila_enc, columnas, canal, indice_grupo, grupos):
         if ws.row_dimensions[n].hidden:
             ocultas.append(n)
 
-        # --- required cells (RESERVA ($) is present here) -------
         faltan = [t for t in OBLIGATORIAS_TEMPLATE if _es_vacio(leidos[t])]
         if faltan:
             errores.append(f"{prefijo}fila {n}: falta {', '.join(faltan)}")
@@ -408,8 +401,6 @@ def _leer_hoja(ws, etiqueta, fila_enc, columnas, canal, indice_grupo, grupos):
             fila_ok = False
             importe = None
 
-        # --- channel of the row itself ---
-        # CANAL is copied as it comes; it matters only when it names ANOTHER of the five channels (a row of a different file).
         celda_canal = leidos["CANAL"]
         if not _es_vacio(celda_canal):
             propio = resolver_grupo(str(celda_canal), grupos)
@@ -420,14 +411,12 @@ def _leer_hoja(ws, etiqueta, fila_enc, columnas, canal, indice_grupo, grupos):
                 )
                 fila_ok = False
 
-        # --- text sanity ----------------------------------------
         valores_base, revisados = {}, set()
         for base_col, tpl in MAPEO_COLUMNAS:
             if base_col in ("Mes", "Importe", "Inicio Vigencia", "Término Vigencia"):
                 continue
             valor = _limpiar(leidos[tpl])
             problema = _problema_de_texto(valor)
-            # 'AGRUPADOR ABIERTO' feeds two Base columns: report it once.
             if problema and tpl not in revisados:
                 errores.append(f"{prefijo}fila {n}: {tpl} {problema}")
                 fila_ok = False
@@ -437,7 +426,6 @@ def _leer_hoja(ws, etiqueta, fila_enc, columnas, canal, indice_grupo, grupos):
         if not fila_ok:
             continue
 
-        # --- dates (informative columns, never fatal) -----------
         inicio, aviso_i = fecha_de(leidos["INICIO"])
         fin, aviso_f = fecha_de(leidos["FIN"])
         for aviso in (aviso_i, aviso_f):
@@ -446,12 +434,11 @@ def _leer_hoja(ws, etiqueta, fila_enc, columnas, canal, indice_grupo, grupos):
 
         valores_base.update({
             "Mes":              mes_fila,
-            COL_BASE_CANAL:     canal,      # 'CT': the channel of the file
+            COL_BASE_CANAL:     canal,
             "Importe":          importe,
             "Inicio Vigencia":  inicio,
             "Término Vigencia": fin,
         })
-        # Agrupador/Descripción Motivo share a source and it was validated above.
         meses_vistos[mes_fila] = meses_vistos.get(mes_fila, 0) + 1
         filas.append({"fila": n, "hoja": ws.title, "valores": valores_base})
 
@@ -494,10 +481,8 @@ def _celdas_con_formula(ruta, celdas):
 
 
 def leer_template(ruta, clave_esperada, grupos=None):
-    """Read and validate ONE template (all its tabs); raises ValueError with every problem found, not just the first.
-    A row whose RESERVA ($) is blank, a dash or invisible characters is SKIPPED and reported as a warning (an uncalculated formula is an error instead).
-    Returns {ruta, nombre, hoja, hojas, fila_encabezado, grupo, canal, fuente_canal, total, sin_importe, advertencias,
-    filas: [{'fila', 'hoja', 'valores': {Base column: value}}]}; 'hojas' is [{'hoja', 'etiqueta', 'filas', 'total'}]."""
+    """Reads and validates ONE template (all its tabs); raises ValueError listing every problem, not just the first. A row whose RESERVA ($) is blank, a dash or invisible characters is skipped with a warning.
+    Returns a dict: ruta, nombre, hojas, canal, total, advertencias and the 'filas' to paste ({'fila', 'hoja', 'valores'})."""
     grupos = grupos if grupos is not None else GRUPOS
     ruta = os.path.abspath(ruta)
     nombre = os.path.basename(ruta)
@@ -521,7 +506,6 @@ def leer_template(ruta, clave_esperada, grupos=None):
         hojas, advertencias = _hojas_del_template(wb, nombre)
         advertencias = list(advertencias)
 
-        # A completely blank tab is skipped (and reported); one with a header but no rows is read and gives 0 rows.
         con_datos = []
         for ws, etiqueta in hojas:
             if _hoja_en_blanco(ws):
@@ -549,13 +533,11 @@ def leer_template(ruta, clave_esperada, grupos=None):
             for ws, etiqueta, fila_enc, columnas in con_datos
         ]
 
-        # --- file-level checks (across tabs) --------------------------
         errores = [e for h in leidas for e in h["errores"]]
         filas = [f for h in leidas for f in h["filas"]]
 
         reserva_vacia = [c for h in leidas for c in h["reserva_vacia"]]
-        # An uncalculated formula reads as blank: that is a file to fix, never a row "without amount".
-        # Only a cell that read as NOTHING can be uncalculated: a dash or an invisible character IS a result.
+        # An uncalculated formula reads as blank, so it is a file to fix (never a row 'without amount'); a dash or invisible character IS a result.
         sin_valor = [celda for celda, _, nada in reserva_vacia if nada]
         con_formula = _celdas_con_formula(ruta, sin_valor) if sin_valor else set()
         if con_formula:
@@ -679,14 +661,12 @@ def leer_layouts_control(rutas, clave_actual, grupos=None):
 
 # --- Planning the paste (pure: reads, validates, writes nothing) ---
 def planificar_pegado(df_base, fila_encabezado, ultima_fila, rutas, clave_actual, grupos=None):
-    """Read every template, validate the lot and work out what the paste will do; writes nothing.
-    df_base, fila_encabezado and ultima_fila come from Consolidacion.leer_base(); clave_actual is the month being run.
-    Returns the plan dict used by aplicar_plan_a_df / aplicar_plan_a_libro / verificar_pegado / resumir_pegado."""
+    """Reads every template, validates the lot and works out what the paste will do (writes nothing). Refuses 'Base' rows of an older paste (channel in 'Canal Venta', 'CT' blank): pasting again would double the money.
+    Returns the plan used by aplicar_plan_a_df / aplicar_plan_a_libro / verificar_pegado / resumir_pegado."""
     grupos = grupos if grupos is not None else GRUPOS
 
     limpias = _rutas_limpias(rutas)
 
-    # --- 'Base' must be pasteable --------------------------------------
     if ultima_fila > fila_encabezado and ultima_fila not in set(df_base["_nfila"]):
         raise ValueError(
             f"La última fila con contenido de '{HOJA_BASE}' (fila {ultima_fila}) no tiene "
@@ -694,7 +674,6 @@ def planificar_pegado(df_base, fila_encabezado, ultima_fila, rutas, clave_actual
             f"taparla ni dejarla en medio de los datos."
         )
 
-    # --- read all the templates, collect ALL the problems --------------
     archivos, problemas = [], []
     for ruta in limpias:
         try:
@@ -723,12 +702,10 @@ def planificar_pegado(df_base, fila_encabezado, ultima_fila, rutas, clave_actual
             f"Ningún template trae renglones con importe en RESERVA ($): no hay nada que traspasar.{avisos}"
         )
 
-    archivos.sort(key=lambda a: a["grupo"])           # block order, deterministic
+    archivos.sort(key=lambda a: a["grupo"])
     # A template with no amounts says nothing about its channel: it must not wipe what 'Base' already holds for it.
     pegados = {a["grupo"] for a in archivos if a["filas"]}
 
-    # --- rows of an OLDER paste: channel in 'Canal Venta', 'CT' still blank ---
-    # Those rows are invisible to the (month, channel) lookup below, so a new paste would double the money: refuse instead.
     if "_canal_venta" in df_base.columns:
         sin_ct = df_base[(df_base["_mes"] == clave_actual) & (df_base["_canal"] == "")]
         viejas = {}
@@ -749,7 +726,6 @@ def planificar_pegado(df_base, fila_encabezado, ultima_fila, rutas, clave_actual
                 f"canal en esas filas (o bórralas) y vuelve a correr; no se escribió nada."
             )
 
-    # --- what already sits in 'Base' for those (month, channel)? -------
     df = asignar_grupos(df_base, grupos)
     a_reemplazar = df[(df["_mes"] == clave_actual) & (df["_grupo"].isin(pegados))]
     reemplazo_por_canal = {
@@ -857,8 +833,7 @@ def _ajustar_rangos(ws, fila_encabezado, ultima_fila):
 
 
 def aplicar_plan_a_libro(wb, plan):
-    """Replace the planned rows of 'Base' and append the new ones in the open openpyxl workbook `wb` (a COPY; the caller saves).
-    Returns the info dict verificar_pegado() and resumir_pegado() need."""
+    """Replaces the planned rows of 'Base' and appends the new ones in the open openpyxl workbook `wb` (a COPY; the caller saves). Returns the info that verificar_pegado / resumir_pegado need."""
     if HOJA_BASE not in wb.sheetnames:
         raise ValueError(f"El archivo no tiene una pestaña llamada '{HOJA_BASE}'.")
     ws = wb[HOJA_BASE]
@@ -874,7 +849,6 @@ def aplicar_plan_a_libro(wb, plan):
     if ultima_col > MAX_COLUMNAS_BASE:
         raise ValueError(f"'{HOJA_BASE}' tiene {ultima_col} columnas; no es la hoja esperada.")
 
-    # --- where do the mapped columns live? ------------------------------
     por_nombre = {}
     for c in range(1, ultima_col + 1):
         clave = norm_texto(ws.cell(row=fila_enc, column=c).value)
@@ -903,10 +877,8 @@ def aplicar_plan_a_libro(wb, plan):
                 f"Pegar valores encima las rompería; no se escribió nada."
             )
 
-    # --- 1. remove the rows being replaced -----------------------------
     ultima = _eliminar_filas(ws, plan["filas_a_reemplazar"], ultima_col, plan["ultima_fila"])
 
-    # --- 2. append the new ones ----------------------------------------
     inicio = ultima + 1
     n = len(plan["filas_nuevas"])
     fin = ultima + n
@@ -919,7 +891,7 @@ def aplicar_plan_a_libro(wb, plan):
                     f"no la sobrescribo. Revisa que no haya datos debajo de la tabla."
                 )
 
-    fila_modelo = ultima if ultima > fila_enc else None   # last data row = style/formula model
+    fila_modelo = ultima if ultima > fila_enc else None
     advertencias = []
     if fila_modelo:
         con_formula_modelo = [
@@ -946,7 +918,6 @@ def aplicar_plan_a_libro(wb, plan):
                 valor = valores[destino[c]]
                 celda.value = valor
                 if isinstance(valor, str):
-                    # A description starting with '=' must stay TEXT (openpyxl would store a formula).
                     celda.data_type = "s"
             elif (celda.value is None and modelo is not None
                   and isinstance(modelo.value, str) and modelo.value.startswith("=")):
@@ -1075,10 +1046,8 @@ def _ruta_copia_traspaso(ruta_libro, ruta_salida, clave_actual):
 
 def traspasar_templates(ruta_libro, rutas_templates, mes=None, ruta_salida=None,
                         grupos=None, callback_status=None):
-    """Paste the 'RESERVAS MANUALES' templates into 'Base' of a COPY of the Reservas workbook and verify it on disk
-    (no 'Variaciones', no PivotTables: that is the other button). Returns resumir_pegado() plus 'ruta', the copy
-    to feed the consolidation. Raises ValueError/FileNotFoundError/PermissionError; on ANY failure the copy is
-    removed and the original untouched."""
+    """Pastes the 'RESERVAS MANUALES' templates into 'Base' of a COPY of the Reservas workbook and verifies it on disk (no 'Variaciones' or PivotTables: that is the other button). Returns resumir_pegado() plus 'ruta', the copy to consolidate.
+    Raises ValueError / FileNotFoundError / PermissionError; on ANY failure the copy is removed and the original stays untouched."""
     def estado(mensaje):
         if callback_status:
             callback_status(mensaje)
@@ -1123,7 +1092,7 @@ def traspasar_templates(ruta_libro, rutas_templates, mes=None, ruta_salida=None,
     return resumen
 
 
-# --- Standalone run: python Reservas_Manuales.py (plans the paste and prints it; writes nothing) ---
+# --- Standalone run: python paste_reserve_templates.py (plans the paste and prints it; writes nothing) ---
 if __name__ == "__main__":
     print("=== Prueba de pegado de Reservas Manuales (standalone, NO escribe) ===")
     ruta = input("Ruta del archivo de Reservas (.xlsx): ").strip().strip('"')

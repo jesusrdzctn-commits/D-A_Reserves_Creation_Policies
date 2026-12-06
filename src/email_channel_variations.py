@@ -1,10 +1,7 @@
-"""RDA Pólizas D&A — send_emails.py: one e-mail per channel to its stakeholder, built from the 'Variaciones' sheet.
-Text and screenshot come from the SAME saved sheet, so they cannot disagree: the bullets are read from the cells,
-the picture is Excel's own snapshot of that block. Excel renders the pictures, Outlook sends (both through COM).
-Recipients are confidential: they live in a per-user file OUTSIDE the project (see ruta_destinatarios), never in code.
-Default mode is 'borrador' (saved in Outlook's Drafts for a last look); 'enviar' sends for real.
-Everything that can fail runs BEFORE the first e-mail leaves: pictures first, then all the messages are built, then sent.
-"""
+"""RDA Pólizas D&A — sends one e-mail per channel to its stakeholder, built from the 'Variaciones' sheet.
+Text and picture come from the SAME saved sheet, so they cannot disagree: bullets are read from the cells, the picture is Excel's snapshot of that block (Excel renders, Outlook sends, both through COM).
+Recipients are confidential: they live in a per-user file OUTSIDE the project (see ruta_destinatarios). Default mode is 'borrador' (saved in Outlook Drafts); 'enviar' sends for real.
+Everything that can fail runs BEFORE the first e-mail leaves: pictures first, then all messages are built, then sent."""
 
 import html
 import json
@@ -18,7 +15,7 @@ from urllib.parse import unquote
 
 from openpyxl import load_workbook
 
-from Consolidacion import GRUPOS, HOJA_VARIACIONES
+from build_variations_sheet import GRUPOS, HOJA_VARIACIONES
 from utils import abrir_excel, cerrar_excel, etiqueta_mes_es, hoja_por_nombre
 
 # --- Message content ---
@@ -55,15 +52,13 @@ ESTRATEGIAS_IMAGEN = (
 PAUSA_PORTAPAPELES = 0.3                 # seconds: let the clipboard settle between copy and paste
 _PNG_FIRMA = b"\x89PNG\r\n\x1a\n"
 
-# Layout of the 'Variaciones' blocks (see Consolidacion): A..H, banner row first, 'Grand Total' row last.
+# Layout of the 'Variaciones' blocks (see build_variations_sheet): A..H, banner row first, 'Grand Total' row last.
 PRIMERA_COL, ULTIMA_COL = 1, 8
 COL_ANTERIOR, COL_ACTUAL = 2, 4          # B and D (C is a spacer)
 TEXTO_TOTAL = "Grand Total"
 
 
-# ----------------------------------------------------------------------
-# Recipients (stored per user, outside the project)
-# ----------------------------------------------------------------------
+# --- Recipients (stored per user, outside the project) ---
 def ruta_destinatarios():
     """%APPDATA%\\RDA_Polizas_DA\\destinatarios.json (RDA_DESTINATARIOS overrides it, for tests). Not next to the code:
     the project is versioned and shared, the addresses are not."""
@@ -150,9 +145,7 @@ def guardar_destinatarios(datos, ruta=None, grupos=None):
     return limpio
 
 
-# ----------------------------------------------------------------------
-# Reading the blocks of 'Variaciones' (pure: no Excel needed)
-# ----------------------------------------------------------------------
+# --- Reading the 'Variaciones' blocks (pure: no Excel needed) ---
 def _numero(valor, celda):
     if isinstance(valor, bool) or not isinstance(valor, (int, float)):
         raise ValueError(f"'{HOJA_VARIACIONES}'!{celda}: esperaba un número y encontré {valor!r}.")
@@ -233,9 +226,7 @@ def leer_bloques(ruta_libro, grupos=None):
     return bloques
 
 
-# ----------------------------------------------------------------------
-# The message (pure)
-# ----------------------------------------------------------------------
+# --- The message (pure) ---
 def describir_variacion(anterior, actual):
     """'Incremento, representa 1.25 MMPs vs mes anterior.' — current minus previous (positive = increase)."""
     delta = round(actual - anterior, 2)
@@ -321,9 +312,7 @@ def previsualizar_correos(ruta_libro, destinatarios=None, canales=None):
     return bloques, correos, omitidos
 
 
-# ----------------------------------------------------------------------
-# Excel pictures and Outlook messages (COM, Windows only)
-# ----------------------------------------------------------------------
+# --- Excel pictures and Outlook messages (COM, Windows only) ---
 def _describir_error(e):
     """A COM error as readable text: 'The parameter is incorrect. (0x80070057)' instead of a raw tuple."""
     args = getattr(e, "args", ())
@@ -351,9 +340,8 @@ def _paeth(a, b, c):
 
 
 def _png_en_blanco(ruta):
-    """True when the PNG is one flat colour (what Excel exports when the paste into the chart silently failed).
-    Reads 8-bit, non-interlaced PNGs (Excel's output) and stops at the first row that is not flat. Anything it cannot
-    read counts as 'has content': the check may miss a blank picture, it never rejects a good one."""
+    """True when the PNG is one flat colour (what Excel exports when the paste into the chart silently failed). Reads 8-bit, non-interlaced PNGs and stops at the first non-flat row.
+    Anything it cannot read counts as 'has content': it may miss a blank picture, but never rejects a good one."""
     try:
         with open(ruta, "rb") as f:
             datos = f.read()
@@ -444,10 +432,8 @@ def _tomar_foto(app, pythoncom, ws, direccion, destino, apariencia, formato):
 
 
 def exportar_imagenes(ruta_libro, rangos, carpeta):
-    """{canal: path of a PNG} with Excel's snapshot of each range of 'Variaciones'. `rangos` = {canal: 'A1:H20'}.
-    The workbook is opened READ-ONLY and closed without saving: the file is never touched.
-    A picture that comes out blank is never accepted: the next strategy of ESTRATEGIAS_IMAGEN is tried, and if all
-    fail this raises, before anything has been mailed."""
+    """Returns {canal: path of a PNG} with Excel's snapshot of each range of 'Variaciones' (`rangos` = {canal: 'A1:H20'}); the workbook is opened read-only and never changed.
+    A blank picture is never accepted: the next strategy of ESTRATEGIAS_IMAGEN is tried, and if all fail this raises before anything is mailed."""
     app, pythoncom = abrir_excel()
     wb = None
     try:
@@ -459,7 +445,7 @@ def exportar_imagenes(ruta_libro, rangos, carpeta):
             pass
         ws.Activate()
         try:
-            app.ActiveWindow.DisplayGridlines = False       # cosmetic: a cleaner picture
+            app.ActiveWindow.DisplayGridlines = False
         except Exception:
             pass
 
@@ -481,7 +467,6 @@ def exportar_imagenes(ruta_libro, rangos, carpeta):
                         rutas[canal] = destino
                         break
                 except Exception as e:
-                    # The clipboard is shared with whatever the user is doing: just try the next strategy.
                     motivos.append(_describir_error(e))
                 time.sleep(0.5)
             if canal not in rutas:
@@ -616,9 +601,8 @@ def _armar_mensaje(outlook, correo, ruta_imagen):
 
 
 def enviar_correos(ruta_libro, destinatarios=None, modo=MODO_BORRADOR, canales=None, callback_status=None):
-    """Build the pictures, then ALL the messages, and only then save (modo 'borrador') or send (modo 'enviar') them.
-    Returns {'modo', 'mes_anterior', 'mes_actual', 'resultados': [{'canal','titulo','estado','detalle'}], 'omitidos': [...]};
-    estado is 'enviado' | 'borrador' | 'error'. Raises (and sends nothing) if the sheet, a picture or a message fails."""
+    """Builds the pictures, then ALL the messages, and only then saves (modo 'borrador') or sends (modo 'enviar') them. Raises, sending nothing, if the sheet, a picture or a message fails.
+    Returns {'modo', 'mes_anterior', 'mes_actual', 'resultados': [{'canal', 'titulo', 'estado', 'detalle'}], 'omitidos'}; estado is 'enviado' | 'borrador' | 'error'."""
     def update_status(mensaje):
         if callback_status:
             callback_status(mensaje)
@@ -683,7 +667,7 @@ def enviar_correos(ruta_libro, destinatarios=None, modo=MODO_BORRADOR, canales=N
         shutil.rmtree(carpeta, ignore_errors=True)
 
 
-# --- Standalone run: python send_emails.py ---
+# --- Standalone run: python email_channel_variations.py ---
 if __name__ == "__main__":
     print("=== Correos de variaciones a los stakeholders (standalone) ===")
     ruta = input("Ruta del archivo con la pestaña 'Variaciones' (.xlsx): ").strip().strip('"')

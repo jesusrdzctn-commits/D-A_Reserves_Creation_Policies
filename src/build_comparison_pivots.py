@@ -1,9 +1,7 @@
-"""RDA Pólizas D&A — Comparativos: builds 'Comparativo BU Mes' and 'Comparativo Agrupador Mes', each with TWO REAL Excel
-PivotTables stacked (top: last year's months, bottom: current year's): Σ Importe by BU / Agrupador x Mes, grand totals on,
-quarter colours, dotted grid and, under the current year, the %, B/W, % VS YAGO and INDEX rows of every BU / Agrupador.
-Uses win32com because openpyxl cannot CREATE a pivot cache; it runs LAST and OPTIONALLY on the file openpyxl already saved
-(never the other way round: an openpyxl round-trip loses a fresh pivot cache). No Excel/pywin32 -> reported as skipped.
-"""
+"""RDA Pólizas D&A — builds the 'Comparativo BU Mes' and 'Comparativo Agrupador Mes' sheets. Each has TWO real Excel PivotTables
+stacked (last year on top, current year below), plus the %, B/W, % VS YAGO and INDEX rows under the current year.
+Needs Excel (win32com) because openpyxl cannot create a pivot cache. Runs LAST and is optional: re-saving the file with openpyxl
+afterwards would lose the fresh pivots. Without Excel it is reported as skipped."""
 
 import math
 import os
@@ -24,15 +22,15 @@ from utils import (
 
 # Excel COM constants as plain numbers: win32com.client.constants breaks inside a PyInstaller .exe.
 XL_UP           = -4162
-XL_DATABASE     = 1       # xlDatabase          (source is a worksheet range)
+XL_DATABASE     = 1
 XL_ROW_FIELD    = 1
 XL_COLUMN_FIELD = 2
 XL_SUM          = -4157
 XL_ASCENDING    = 1
-XL_TABULAR_ROW  = 1       # xlTabularRow        (row field shown in its own column)
-XL_CENTER       = -4108   # xlCenter
-XL_DOT          = -4118   # xlDot                (dotted line style)
-XL_BORDES_EXTERNOS   = (7, 8, 9, 10)   # xlEdgeLeft, xlEdgeTop, xlEdgeBottom, xlEdgeRight
+XL_TABULAR_ROW  = 1
+XL_CENTER       = -4108
+XL_DOT          = -4118
+XL_BORDES_EXTERNOS   = (7, 8, 9, 10)  # left, top, bottom, right edges
 XL_INSIDE_VERTICAL   = 11
 XL_INSIDE_HORIZONTAL = 12
 
@@ -67,7 +65,7 @@ COMPARATIVOS = [
 
 
 # --- Layout ---
-FILA_ENCABEZADO_HOJA = 1   # sheet heading
+FILA_ENCABEZADO_HOJA = 1
 FILA_PRIMERA_TABLA   = 4   # first pivot lands here; its banner goes one row above
 FILAS_ENTRE_TABLAS   = 3   # blank rows between one pivot's last row and the next banner
 
@@ -82,8 +80,7 @@ NOMBRE_CAMPO_VALOR = "Suma de Importe"
 TITULO_TABLA = "Creaciones {anio}"
 
 
-# Per row item (BU or Agrupador), under the current-year pivot (same layout as the stakeholder's template): label row, these 4 rows
-# (grouped in Excel), one blank row. FILAS_ANTES_ANALISIS blank rows separate the pivot's Grand Total from the first label.
+# Under the current-year pivot each BU / Agrupador gets a label row, these 4 rows (grouped in Excel) and a blank row, like the stakeholder's template.
 ETIQUETAS_ANALISIS   = ("%", "B/W", "% VS YAGO", "INDEX")
 FILAS_ANTES_ANALISIS = 1
 FILAS_POR_BLOQUE     = 1 + len(ETIQUETAS_ANALISIS) + 1
@@ -91,8 +88,8 @@ TEXTO_SIN_ETIQUETA   = "(en blanco)"
 TOLERANCIA_ANALISIS  = 1e-6    # relative; amounts also get an absolute 0.01 (cents)
 
 # --- Styles — same palette as the 'Variaciones' sheet ---
-GRIS_CREACIONES = "BFBFBF"   # banner above each pivot
-AZUL_TITULO     = "DCE6F2"   # sheet heading
+GRIS_CREACIONES = "BFBFBF"
+AZUL_TITULO     = "DCE6F2"
 
 FUENTE = "Calibri"
 TAM    = 10
@@ -125,9 +122,9 @@ def _bloque(ws, fila1, col1, fila2, col2):
 
     if valores is None:
         return [[None] * (col2 - col1 + 1)]
-    if not isinstance(valores, tuple):          # single cell
+    if not isinstance(valores, tuple):
         return [[valores]]
-    if valores and not isinstance(valores[0], tuple):   # single row
+    if valores and not isinstance(valores[0], tuple):
         return [list(valores)]
     return [list(fila) for fila in valores]
 
@@ -214,7 +211,6 @@ def _nombres_de_tablas(wb):
             for pt in ws.PivotTables():
                 nombres.add(str(pt.Name))
         except Exception:
-            # A sheet with no pivots (or a chart sheet) has nothing to add.
             pass
     return nombres
 
@@ -249,8 +245,6 @@ def _filtrar_meses(campo, meses_visibles):
 
 
 def _crear_tabla(cache, ws, fila, nombre_tabla, campo_fila, meses_visibles):
-    """Create one PivotTable at row `fila`, column A, and return it. ManualUpdate is on for the whole build:
-    otherwise Excel recalculates after every property touched, the difference between a blink and several seconds."""
     destino = f"'{ws.Name}'!R{fila}C1"
     pt = cache.CreatePivotTable(TableDestination=destino, TableName=nombre_tabla)
 
@@ -278,19 +272,19 @@ def _crear_tabla(cache, ws, fila, nombre_tabla, campo_fila, meses_visibles):
         # 'Mes' is text, so an A-Z sort of ONE year's keys is chronological (M01 < ... < M12); mixing years would break it.
         c_mes.AutoSort(XL_ASCENDING, c_mes.Name)
 
-        pt.RowGrand    = True   # 'Grand Total' COLUMN on the right  (year per row)
-        pt.ColumnGrand = True   # 'Grand Total' ROW at the bottom    (total per month)
+        pt.RowGrand    = True
+        pt.ColumnGrand = True
         pt.RowAxisLayout(XL_TABULAR_ROW)
 
         if ESTILO_TABLA:
             try:
                 pt.TableStyle2 = ESTILO_TABLA
             except Exception:
-                pass   # unknown style name in this Excel build — cosmetic only
+                pass
         try:
             pt.HasAutoFormat = False   # a refresh must not shrink the column widths set by _ajustar_anchos
         except Exception:
-            pass       # cosmetic only
+            pass
     finally:
         # Always hand the pivot back in auto-update mode: a workbook saved with ManualUpdate on opens with a pivot that never refreshes.
         pt.ManualUpdate = False
@@ -299,7 +293,6 @@ def _crear_tabla(cache, ws, fila, nombre_tabla, campo_fila, meses_visibles):
 
 
 def _banner(ws, fila, texto, color, tam=TAM):
-    """Write one of the coloured title cells above a pivot."""
     celda = ws.Cells(fila, 1)
     celda.Value = texto
     celda.Font.Name = FUENTE
@@ -315,7 +308,7 @@ def _preparar_hoja(wb, nombre):
     for i in range(1, wb.Worksheets.Count + 1):
         if str(wb.Worksheets(i).Name) == nombre:
             posicion = i
-            wb.Worksheets(i).Delete()   # DisplayAlerts is already off
+            wb.Worksheets(i).Delete()
             break
 
     if posicion is not None and posicion <= wb.Worksheets.Count:
@@ -348,9 +341,8 @@ def _numero(valor, donde):
 
 
 def leer_geometria(valores, fila0, col0):
-    """Parse the values of a pivot's TableRange2 (top-left at fila0/col0) WITHOUT trusting any localised text:
-    the month header row is the first one holding month keys, the last row is the Grand Total row (ColumnGrand), the last
-    column the Grand Total column. Returns rows/columns by label and the numbers, for formulas and for the check."""
+    """Reads a pivot's values without trusting localised text: finds the month header row and the Grand Total row / column.
+    Returns the labels and numbers the formulas and the checks need."""
     if len(valores) < 3 or min(len(f) for f in valores) < 3:
         raise ValueError("La tabla dinámica es demasiado pequeña para analizarla.")
 
@@ -378,7 +370,7 @@ def leer_geometria(valores, fila0, col0):
         if etiqueta in filas:
             raise ValueError(f"La etiqueta '{etiqueta}' se repite en la tabla dinámica.")
         filas[etiqueta] = fila0 + i
-        crudas[etiqueta] = None if vacia else crudo      # None = the label cell is empty: written as text, not linked
+        crudas[etiqueta] = None if vacia else crudo
         orden.append(etiqueta)
         for clave, col in meses.items():
             datos[(etiqueta, clave)] = _numero(valores[i][col - col0], f"{etiqueta} / {clave}")
@@ -391,17 +383,13 @@ def leer_geometria(valores, fila0, col0):
 
 
 def _clave_anio_anterior(clave):
-    """'M10-26' -> 'M10-25'."""
     fecha = parse_clave_mes(clave)
     return clave_mes(fecha.replace(year=fecha.year - 1))
 
 
 def planear_analisis(prev, cur, fila_inicio):
-    """Rows of the analysis under the current-year pivot, one block per row item (the current year's first, then the ones
-    only last year had, so the B/W of every month adds up to the pivots' difference). Cells point at the pivot cells of
-    the SAME item and the SAME month (matched by label and key, never by position); a missing counterpart is 0.
-    Returns {'filas': [spec], 'grupos': [(first, last)], 'fila_fin', 'columnas'}; a spec is one row of cells with
-    its formulas AND the value they must give (computed here from the pivot numbers, to check Excel's answer)."""
+    """Plans the analysis rows under the current-year pivot, one block per BU / Agrupador, linked to the pivot cells by label and month (never by position).
+    Each cell carries its formula and the value Excel must return, so the result can be checked afterwards."""
     meses = sorted(cur["meses"].items(), key=lambda par: par[1])
     orden = list(cur["orden"]) + [e for e in prev["orden"] if e not in cur["filas"]]
     col_etiqueta = get_column_letter(cur["col0"])
@@ -504,8 +492,7 @@ def revisar_hoja(plan, leido, fila0, col0):
 
 
 def planear_colores_q(geom):
-    """[(row1, col1, row2, col2, 'RRGGBB')]: each month column from its header cell to its Grand Total cell gets its
-    calendar quarter's colour; neighbouring columns of one quarter merge into a single range."""
+    """[(row1, col1, row2, col2, 'RRGGBB')]: each month column gets its calendar-quarter colour; neighbouring columns of a quarter merge."""
     rangos = []
     for clave, col in sorted(geom["meses"].items(), key=lambda par: par[1]):
         color = COLORES_Q[(parse_clave_mes(clave).month - 1) // 3 + 1]
@@ -517,7 +504,6 @@ def planear_colores_q(geom):
 
 
 def _pintar_trimestres(ws, geom):
-    """Colour the month columns of one pivot by quarter."""
     for fila1, col1, fila2, col2, color in planear_colores_q(geom):
         ws.Range(ws.Cells(fila1, col1), ws.Cells(fila2, col2)).Interior.Color = _color_excel(color)
 
@@ -555,7 +541,6 @@ def _dar_formato_tabla(ws, geom, fila1, col1, fila2, col2):
 
 
 def _dar_formato_analisis(ws, plan):
-    """Each analysis block (label row + its four rows): dotted grid, black text and centred month cells."""
     ultima_col = max(plan["columnas"])
     for primera, ultima in plan["grupos"]:
         bloque = _rango(ws, primera - 1, 1, ultima, ultima_col)
@@ -574,7 +559,7 @@ def _ajustar_anchos(ws, ultima_col):
 
 
 def _escribir_analisis(ws, plan):
-    """Write the planned rows (one COM call per row of cells), group each block's four rows and leave the font uniform."""
+    """Writes the planned rows (one COM call per row), groups each block's four rows and sets a uniform font."""
     ultima_col = max(plan["columnas"])
     area = ws.Range(ws.Cells(plan["fila_inicio"], 1), ws.Cells(plan["fila_fin"], ultima_col))
     area.Font.Name = FUENTE
@@ -626,23 +611,21 @@ def _agregar_analisis(ws, prev, cur, nombre_hoja, campo_fila):
 
 def _construir_hoja(wb, cache, nombre_hoja, encabezado_hoja, campo_fila,
                     prefijo_tabla, anios, meses_por_anio, ocupados, update_status):
-    """Build one comparison sheet: heading, one banner + one pivot per year (quarter colours, dotted grid) and, under
-    the last pivot, the analysis rows. Returns (ws, [info de cada tabla], [advertencias], analisis | None)."""
+    """Builds one comparison sheet: a banner + pivot per year, then the analysis rows. Returns (ws, tables, warnings, analysis | None)."""
     ws = _preparar_hoja(wb, nombre_hoja)
     _banner(ws, FILA_ENCABEZADO_HOJA, encabezado_hoja, AZUL_TITULO, tam=TAM + 1)
 
     geometrias = {}
     tablas, advertencias = [], []
     fila = FILA_PRIMERA_TABLA
-    ancho_usado = 1   # right-most column holding a pivot
+    ancho_usado = 1
 
     for anio in anios:
         meses = meses_por_anio.get(anio, [])
         _banner(ws, fila - 1, TITULO_TABLA.format(anio=anio), GRIS_CREACIONES)
 
         if not meses:
-            # No data for that year: write a note, not a pivot (a pivot cannot have every column hidden, and the
-            # alternative would show the OTHER year's months under this banner).
+            # No data for a year: write a note instead of a pivot (a pivot cannot have every column hidden).
             aviso = (f"Sin movimientos de {anio} en la pestaña '{HOJA_BASE}' "
                      f"— no hay nada que tabular.")
             ws.Cells(fila, 1).Value = aviso
@@ -675,7 +658,6 @@ def _construir_hoja(wb, cache, nombre_hoja, encabezado_hoja, campo_fila,
         ancho_usado = max(ancho_usado, ultima_col)
         geometrias[anio] = leer_geometria(_bloque(ws, rango.Row, rango.Column, fila_fin, ultima_col),
                                           rango.Row, rango.Column)
-        # Cosmetic only (two separate tries): a colour or border Excel refuses must not discard the pivots.
         try:
             _pintar_trimestres(ws, geometrias[anio])
         except Exception as e:
@@ -694,7 +676,7 @@ def _construir_hoja(wb, cache, nombre_hoja, encabezado_hoja, campo_fila,
             "celda":  f"A{fila}",
         })
 
-        fila = fila_fin + FILAS_ENTRE_TABLAS + 2   # +1 blank, +1 for the next banner
+        fila = fila_fin + FILAS_ENTRE_TABLAS + 2
 
     analisis = None
     previa, actual = geometrias.get(anios[0]), geometrias.get(anios[-1])
@@ -711,13 +693,12 @@ def _construir_hoja(wb, cache, nombre_hoja, encabezado_hoja, campo_fila,
             f"no se agregaron las filas de análisis."
         )
 
-    # Widths last, once everything is on the sheet.
     try:
         _ajustar_anchos(ws, ancho_usado)
     except Exception:
         pass
 
-    ws.Cells(1, 1).Select()   # leave the sheet scrolled to the top
+    ws.Cells(1, 1).Select()
     return ws, tablas, advertencias, analisis
 
 
@@ -729,11 +710,8 @@ def construir_comparativos(
     sobrescribir_original=True,
     callback_status=None,
 ):
-    """Build the 'Comparativo BU Mes' and 'Comparativo Agrupador Mes' sheets in the Reservas workbook (normally the COPY
-    construir_variaciones() just wrote). `mes` decides which year is 'current'. sobrescribir_original defaults to TRUE here,
-    unlike the other modules: copying a copy would split the pivots and the matrices across two files.
-    Returns a dict: ruta, anio_actual, anio_anterior, fila_encabezado, filas_base, hojas, tablas, meses_por_anio, advertencias,
-    analisis (one summary per sheet that got the %, B/W, % VS YAGO, INDEX rows: hoja, campo, elementos, meses, filas)."""
+    """Builds the two comparison sheets in the Reservas workbook (normally the copy just written by construir_variaciones); `mes` decides which year is 'current'.
+    Unlike the other modules it overwrites the file by default (a copy of a copy would split pivots and matrices). Returns a dict: ruta, years, warnings, summary per sheet."""
     def update_status(mensaje):
         if callback_status:
             callback_status(mensaje)
@@ -741,7 +719,6 @@ def construir_comparativos(
     if not os.path.exists(ruta_libro):
         raise FileNotFoundError(f"Archivo no encontrado: {ruta_libro}")
 
-    # --- Which two years are we comparing? ----------------------------
     if mes is None:
         fecha = datetime.today()
     elif isinstance(mes, str):
@@ -751,7 +728,6 @@ def construir_comparativos(
     anio_actual   = fecha.year
     anio_anterior = anio_actual - 1
 
-    # --- Where the result goes ----------------------------------------
     if sobrescribir_original:
         ruta_final = os.path.abspath(ruta_libro)
     else:
@@ -775,7 +751,6 @@ def construir_comparativos(
         wb = app.Workbooks.Open(ruta_final, UpdateLinks=0, ReadOnly=False)
         ws_base = hoja_por_nombre(wb, HOJA_BASE)
 
-        # --- Where does the source table start and end? ---------------
         fila_encabezado = _localizar_fila_encabezado(ws_base)
         encabezados     = _encabezados(ws_base, fila_encabezado)
         if not encabezados:
@@ -787,7 +762,7 @@ def construir_comparativos(
         c_mes = _indice_columna(encabezados, COL_MES)
         c_bu  = _indice_columna(encabezados, COL_BU)
         c_agr = _indice_columna(encabezados, COL_AGRUPADOR)
-        _indice_columna(encabezados, COL_IMPORTE)   # fail early if it is missing
+        _indice_columna(encabezados, COL_IMPORTE)
 
         fila_inicio = fila_encabezado + 1
         fila_fin    = _ultima_fila(ws_base, fila_inicio, (c_mes, c_bu, c_agr))
@@ -803,7 +778,6 @@ def construir_comparativos(
             f"({n_filas:,} renglones, {len(encabezados)} columnas)"
         )
 
-        # --- Which months exist, and under which year? ----------------
         meses_por_anio = _meses_por_anio(ws_base, fila_inicio, fila_fin, c_mes)
         advertencias = []
         if None in meses_por_anio:
@@ -819,8 +793,7 @@ def construir_comparativos(
             f"{len(meses_por_anio.get(anio_actual, []))} mes(es) con datos"
         )
 
-        # --- One cache, four pivots ---
-        # All four tables read the same range, so they share one PivotCache: data stored once, one 'Actualizar' refreshes all.
+        # All four tables read the same range, so they share ONE pivot cache: one refresh updates all.
         direccion = (
             f"'{ws_base.Name}'!R{fila_encabezado}C1:R{fila_fin}C{len(encabezados)}"
         )
@@ -828,7 +801,7 @@ def construir_comparativos(
 
         ocupados = _nombres_de_tablas(wb)
         hojas, tablas, analisis = [], [], []
-        anios = [anio_anterior, anio_actual]     # last year on top, current below
+        anios = [anio_anterior, anio_actual]
 
         for nombre_hoja, encabezado_hoja, campo_fila, prefijo in COMPARATIVOS:
             update_status(f"🧮 Construyendo '{nombre_hoja}'...")
@@ -862,7 +835,7 @@ def construir_comparativos(
         cerrar_excel(app, wb, pythoncom)
 
 
-# --- Standalone run: python Comparativos.py ---
+# --- Standalone run: python build_comparison_pivots.py ---
 if __name__ == "__main__":
     print("=== Prueba de tablas dinámicas comparativas (standalone) ===")
     ruta = input("Ruta del archivo de Reservas (.xlsx): ").strip().strip('"')
