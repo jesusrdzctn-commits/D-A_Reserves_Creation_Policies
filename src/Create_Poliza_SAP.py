@@ -16,6 +16,7 @@ from utils import cerrar_excel as _cerrar_excel
 from utils import error_de_excel as _error_de
 from utils import es_vacio_excel as _vacio
 from utils import hoja_por_nombre as _hoja
+from utils import importe_de_texto
 from utils import motivo_reserva_omitida
 from utils import norm_texto as _norm
 
@@ -104,6 +105,9 @@ CT_COMO_TEXTO = False
 
 # Clear the eight columns first so a shorter month leaves no stale rows (contents only, never above row 1 of data).
 LIMPIAR_ANTES = True
+
+# Format given to a Text-formatted RESERVA ($) cell before its number is written into the copy.
+FORMATO_IMPORTE = "#,##0.00"
 
 # How many offending cells to list per problem in the summary.
 MAX_ERRORES_REPORTADOS = 10
@@ -427,7 +431,8 @@ def validar_catalogo(catalogo):
 def validar_entradas(seccion):
     """Check one tab's input cells BEFORE writing: present, free of Excel errors, RESERVA ($) a finite number.
     Rows whose RESERVA ($) carries no amount (0, blank, '-') are left out of the policy and not checked further.
-    Returns (problems, omitted): problems = {'hoja', 'titulo', 'tipo', 'total', 'celdas'}; omitted = {'cero': n, 'blanco': [cells], 'guion': [cells]}."""
+    Returns (problems, omitted, converted): problems = {'hoja', 'titulo', 'tipo', 'total', 'celdas'};
+    omitted = {'cero': n, 'blanco': [cells], 'guion': [cells]}; converted = RESERVA ($) typed as text, still to be written."""
     ws, nombre = seccion["hoja"], seccion["nombre"]
     ini, fin = seccion["fila_inicio"], seccion["fila_fin"]
     leidas = {
@@ -437,9 +442,16 @@ def validar_entradas(seccion):
 
     grupos = {}
     omitidas = {"cero": 0, "blanco": [], "guion": []}
+    convertidas = []
     letra_reserva = seccion["columnas"]["reserva"]["letra"]
     for i in range(fin - ini + 1):
         fila = ini + i
+        reserva = leidas["reserva"][i]
+        numero = importe_de_texto(reserva) if isinstance(reserva, str) else None
+        if numero is not None:
+            convertidas.append({"fila": fila, "celda": f"{nombre}!{letra_reserva}{fila}",
+                                "texto": reserva.strip(), "numero": numero})
+            leidas["reserva"][i] = numero
         motivo = motivo_reserva_omitida(leidas["reserva"][i])
         if motivo == "cero":
             omitidas["cero"] += 1
@@ -473,7 +485,30 @@ def validar_entradas(seccion):
     for (titulo, tipo), celdas in grupos.items():
         problemas.append({"hoja": nombre, "titulo": titulo, "tipo": tipo,
                           "total": len(celdas), "celdas": celdas[:MAX_ERRORES_REPORTADOS]})
-    return problemas, omitidas
+    return problemas, omitidas, convertidas
+
+
+def _escribir_convertidas(ws, idx, convertidas):
+    """Replace text amounts with their numbers in the working COPY, reading each one back (the formulas need numbers)."""
+    for c in convertidas:
+        celda = ws.Cells(c["fila"], idx)
+        if celda.NumberFormat == "@":
+            celda.NumberFormat = FORMATO_IMPORTE
+        celda.Value2 = c["numero"]
+        leido = celda.Value2
+        if not isinstance(leido, (int, float)) or not math.isclose(leido, c["numero"], rel_tol=1e-12, abs_tol=1e-9):
+            raise RuntimeError(f"No pude escribir el importe convertido en {c['celda']} (quedó {leido!r}).")
+
+
+def _avisos_convertidas(convertidas):
+    """Warning listing the text amounts turned into numbers, original -> result, so they can be reviewed."""
+    todas = [c for lista in convertidas.values() for c in lista]
+    if not todas:
+        return []
+    resto = len(todas) - MAX_ERRORES_REPORTADOS
+    detalle = ", ".join(f"{c['celda']} '{c['texto']}' → {c['numero']:,.2f}" for c in todas[:MAX_ERRORES_REPORTADOS])
+    return [f"{len(todas)} RESERVA ($) venían como TEXTO y se convirtieron a número en la copia: "
+            + detalle + (f", ...y {resto} más" if resto > 0 else "")]
 
 
 def _contar_omitidas(*omitidas):
@@ -621,18 +656,18 @@ def _procesar_libro(ruta, convertir_a_valores, update_status):
         catalogo = localizar_catalogo(wb)
         validar_catalogo(catalogo)
 
-        problemas, omitidas = [], {}
+        problemas, omitidas, convertidas = [], {}, {}
         for s in secciones:
             if bool(s["hoja"].ProtectContents):
                 raise ValueError(
                     f"La pestaña '{s['nombre']}' está protegida: no puedo escribir en "
                     f"ella.\n\nQuítale la protección y vuelve a intentar."
                 )
-            problemas_hoja, omitidas[s["nombre"]] = validar_entradas(s)
+            problemas_hoja, omitidas[s["nombre"]], convertidas[s["nombre"]] = validar_entradas(s)
             problemas += problemas_hoja
         if problemas:
             raise ValueError(_texto_problemas_entradas(problemas))
-        avisos += _avisos_omitidas(omitidas)
+        avisos += _avisos_omitidas(omitidas) + _avisos_convertidas(convertidas)
 
         for s in secciones:
             update_status(
@@ -647,6 +682,8 @@ def _procesar_libro(ruta, convertir_a_valores, update_status):
             ws = s["hoja"]
             cols = s["columnas"]
             ini, fin = s["fila_inicio"], s["fila_fin"]
+
+            _escribir_convertidas(ws, cols["reserva"]["idx"], convertidas[s["nombre"]])
 
             # Never above fila_inicio: rows 1-5 hold the title, banner and totals.
             if LIMPIAR_ANTES:

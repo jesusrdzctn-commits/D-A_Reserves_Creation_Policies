@@ -1,7 +1,7 @@
-"""RDA Pólizas D&A — builds ONE 'Póliza Carga Batch' ('GL Posting Upload') from the finished 'PÓLIZA SAP' of the channel
-layouts (each with its 'Reservas Manuales' and 'Reservas Rentas' tabs): one debit block, then one credit block.
-Rows without an amount (0, blank, '-') are left out. Fills the orange fields and the credit GL Account, adds the
-'Validación - Cifras Control' sheet (two PivotTables), reads everything back and saves only if it matches.
+"""RDA Pólizas D&A — builds the 'Póliza Carga Batch' ('GL Posting Upload') from the finished 'PÓLIZA SAP' of the channel
+layouts: one debit block, then one credit block with the SAME rows. Above MAX_LINEAS_POR_POLIZA lines it is split into
+several files, each balanced on its own. Rows without an amount (0, blank, '-') are left out. Fills the orange fields and
+the credit GL Account, adds 'Validación - Cifras Control', reads everything back and saves only if all files match.
 """
 
 import math
@@ -61,6 +61,10 @@ FORMATO_FECHA = "%d.%m.%Y"
 # GL Account of the credit block, only for cells left empty: 'PROMOCIONAL' in the Line item Text -> first account.
 PALABRA_PROMOCIONAL = "PROMOCIONAL"
 CUENTA_PROMOCIONAL, CUENTA_RESTO = "0001011003", "0002031130"
+
+# SAP takes at most 1000 lines per upload, so bigger policies are split. Lines = debit + credit: each file carries
+# the same rows in both blocks (half of this number each) and therefore balances on its own.
+MAX_LINEAS_POR_POLIZA = 800
 
 ENCABEZADOS_DESTINO = (
     DEST_CUENTA, DEST_DEBITO, DEST_CREDITO, DEST_CEBE, DEST_SEGMENTO, DEST_ASIGNACION, DEST_TEXTO,
@@ -149,13 +153,19 @@ def _misma_ruta(a, b):
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
-def _nombre_salida(ruta_plantilla):
-    """Output name from the template's: everything from 'template' on is dropped and a date stamp ALWAYS appended
-    ('...OT 26 template_IA_v2.xlsx' -> '...OT 26_20261027.xlsx'), so it can never equal the template's name."""
+def _partes_nombre(ruta_plantilla):
+    """(stem, extension) of the output names: everything from 'template' on is dropped from the template's name."""
     base, ext = os.path.splitext(os.path.basename(ruta_plantilla))
     limpio = re.sub(r"[\s_\-]*template.*$", "", base, flags=re.IGNORECASE).strip(" _-")
-    sello = datetime.today().strftime("%Y%m%d")
-    return f"{limpio or base}_{sello}{ext}"
+    return limpio or base, ext
+
+
+def _nombre_salida(ruta_plantilla, sello, parte=1, total=1):
+    """'...OT 26 template_IA_v2.xlsx' -> '...OT 26_20261027.xlsx', plus '_P2de3' when the policy is split.
+    The date stamp ALWAYS goes in, so an output can never take the template's name."""
+    base, ext = _partes_nombre(ruta_plantilla)
+    sufijo = f"_P{parte}de{total}" if total > 1 else ""
+    return f"{base}_{sello}{sufijo}{ext}"
 
 
 def referencia_de_usuario(ruta_perfil=None):
@@ -951,6 +961,188 @@ def _crear_cifras_control(wb, ws_gl, columnas, fila_enc, bloques, datos, cuentas
         ]
 
 
+# --- Splitting into several files ---
+def _partir(conservar, max_filas):
+    """The kept rows in consecutive groups of at most `max_filas`: one mask over the original rows per file."""
+    vivas = [i for i, c in enumerate(conservar) if c]
+    mascaras = []
+    for inicio in range(0, len(vivas), max_filas):
+        mascara = [False] * len(conservar)
+        for i in vivas[inicio:inicio + max_filas]:
+            mascara[i] = True
+        mascaras.append(mascara)
+    return mascaras
+
+
+def _llenar_poliza(app, ruta_tmp, secciones, plan, datos, campos, avisos, update_status):
+    """Fill one copy of the template (already at `ruta_tmp`) with the rows of `datos`, read it back, add the control
+    sheet and save. Returns the facts of that file; non-blocking warnings are appended to `avisos`."""
+    wb = _abrir_libro(app, ruta_tmp, solo_lectura=False)
+    try:
+        ws = _hoja_plantilla(wb)
+        n = len(datos[CLAVE_MONTO]["valores"])
+
+        # --- Locate the template columns -----------------------------
+        fila_encabezado, columnas = _localizar_destino(ws)
+        bloques = _bloques(fila_encabezado, n)
+        if LIMPIAR_ANTES:
+            _limpiar_destino(ws, fila_encabezado, columnas)
+
+        # --- Paste ---------------------------------------------------
+        update_status("✍️  Pegando valores en la plantilla (Débito y Crédito)...")
+        _pegar_todo(app, ws, columnas, bloques, plan)
+
+        # --- Orange fields + credit GL Account -------------------------
+        update_status("🟧 Llenando campos fijos y cuentas del bloque de crédito...")
+        desde, hasta = bloques["debito"][0], bloques["credito"][1]
+        _rellenar_naranjas(ws, columnas, desde, hasta, campos, avisos)
+        cuentas_credito = _completar_cuentas(ws, columnas, desde, hasta, avisos)
+
+        # --- Read back and compare ------------------------------------
+        update_status("🧮 Verificando lo escrito contra los Layouts...")
+        diferencias, sumas, _ = _verificar(ws, columnas, bloques, datos, n)
+        diferencias += _verificar_naranjas(ws, columnas, desde, hasta, campos)
+        if diferencias:
+            raise RuntimeError(
+                "La verificación posterior al pegado encontró diferencias, así que "
+                "NO se generó la Póliza Carga Batch:\n\n"
+                + "\n".join(f"     • {d}" for d in diferencias)
+            )
+
+        # --- Control sheet (never blocks the policy) -------------------
+        update_status(f"📊 Armando '{HOJA_CIFRAS}' (dos tablas dinámicas)...")
+        cuentas_por_fila = [_cuenta_contrapartida(v) for v in datos[CLAVE_CONCEPTO]["valores"]]
+        cifras, avisos_cifras = _crear_cifras_control(
+            wb, ws, columnas, fila_encabezado, bloques, datos, cuentas_por_fila,
+            {"debito": sumas.get(DEST_DEBITO, 0.0), "credito": sumas.get(DEST_CREDITO, 0.0)},
+        )
+        avisos.extend(avisos_cifras)
+
+        update_status("💾 Guardando...")
+        wb.Save()
+        return {
+            "hoja":            str(ws.Name),
+            "filas":           n,
+            "lineas":          2 * n,
+            "bloque_debito":   bloques["debito"],
+            "bloque_credito":  bloques["credito"],
+            "total_debito":    sumas.get(DEST_DEBITO, 0.0),
+            "total_credito":   sumas.get(DEST_CREDITO, 0.0),
+            "cuentas_credito": cuentas_credito,
+            "cifras_control":  cifras,
+        }
+    finally:
+        try:
+            wb.Close(SaveChanges=False)
+        except Exception:
+            pass
+
+
+def _verificar_particion(datos, partes, polizas):
+    """The files together must be exactly the one policy: the same rows in the same order (none lost or repeated),
+    each file within the line limit and the read-back totals adding up. Returns the differences (empty = fine)."""
+    diferencias = []
+    repartidas = [c for parte in partes for c in parte[CLAVE_MONTO]["celdas"]]
+    if repartidas != datos[CLAVE_MONTO]["celdas"]:
+        diferencias.append("Los renglones repartidos entre las pólizas no son exactamente los de la póliza "
+                           "(faltan, sobran o se repiten).")
+    for k, poliza in enumerate(polizas, start=1):
+        if poliza["lineas"] > MAX_LINEAS_POR_POLIZA:
+            diferencias.append(f"La póliza {k} trae {poliza['lineas']:,} líneas y el máximo es "
+                               f"{MAX_LINEAS_POR_POLIZA:,}.")
+    total = math.fsum(datos[CLAVE_MONTO]["valores"])
+    for lado, clave in ((DEST_DEBITO, "total_debito"), (DEST_CREDITO, "total_credito")):
+        suma = math.fsum(p[clave] for p in polizas)
+        if abs(suma - total) > TOLERANCIA_TOTAL:
+            diferencias.append(f"Σ {lado} de las pólizas = {suma:,.2f} y los renglones suman {total:,.2f}.")
+    return diferencias
+
+
+def _avisos_por_poliza(avisos, total):
+    """One line per distinct warning ({warning: [file numbers]}) saying which files it belongs to, so a split run
+    does not repeat the same text once per file."""
+    if total == 1:
+        return list(avisos)
+    lineas = []
+    for aviso, numeros in avisos.items():
+        cuales = ("Todas las pólizas" if len(numeros) == total
+                  else f"Póliza(s) {', '.join(map(str, numeros))} de {total}")
+        lineas.append(f"{cuales}: {aviso}")
+    return lineas
+
+
+def _renombrar(origen, destino):
+    """os.replace with a few retries: Excel or the antivirus may hold the file for a moment."""
+    for intento in range(INTENTOS):
+        try:
+            os.replace(origen, destino)
+            return
+        except PermissionError:
+            if intento == INTENTOS - 1:
+                raise
+            time.sleep(ESPERA_SEG * (intento + 1))
+
+
+def _publicar(pares):
+    """Give every temp file its final name, ALL or NONE: existing finals are set aside first and come back if any
+    rename fails. `pares` = [(temp, final)]. Returns warnings; raises RuntimeError when nothing could be published."""
+    respaldos, publicados = [], []
+    actual = None
+    try:
+        for _, actual in pares:
+            if os.path.exists(actual):
+                respaldo = os.path.join(os.path.dirname(actual),
+                                        f"_bak{os.getpid()}_{int(time.time())}_{os.path.basename(actual)}")
+                _renombrar(actual, respaldo)
+                respaldos.append((respaldo, actual))
+        for tmp, actual in pares:
+            _renombrar(tmp, actual)
+            publicados.append((tmp, actual))
+    except OSError as e:
+        atascados, sin_restaurar = [], []       # new files that stayed in place / old versions not put back
+        for tmp, final in reversed(publicados):
+            try:
+                _renombrar(final, tmp)          # back to temp; the caller deletes it
+            except OSError:
+                atascados.append(final)
+        for respaldo, final in reversed(respaldos):
+            try:
+                _renombrar(respaldo, final)     # also overwrites a new file that could not be taken back
+                if final in atascados:
+                    atascados.remove(final)
+            except OSError:
+                sin_restaurar.append(f"La versión anterior de '{final}' quedó guardada como '{respaldo}'.")
+        pendientes = [f"'{f}' es de esta corrida fallida: bórralo y NO lo subas." for f in atascados] + sin_restaurar
+        mensaje = (f"No pude dejar el archivo '{os.path.basename(actual)}' en su lugar "
+                   f"(¿está abierto en Excel?):\n\n{e}\n\n")
+        if pendientes:
+            mensaje += "⚠️ Revisa la carpeta antes de seguir:\n" + "\n".join(f"     • {p}" for p in pendientes)
+        else:
+            mensaje += "No se cambió ningún archivo. Ciérralo y vuelve a correr el paso 3."
+        raise RuntimeError(mensaje) from e
+
+    avisos = []
+    for respaldo, _ in respaldos:
+        try:
+            os.remove(respaldo)
+        except OSError:
+            avisos.append(f"Quedó un respaldo de la versión anterior, bórralo a mano: {respaldo}")
+    return avisos
+
+
+def _otras_del_dia(carpeta, ruta_plantilla, sello, propias):
+    """Names of output files from an earlier run TODAY that this run did not replace (e.g. it had more parts);
+    `propias` = the paths that do not count (this run's files and its inputs)."""
+    base, ext = _partes_nombre(ruta_plantilla)
+    patron = re.compile(rf"{re.escape(base)}_{sello}(_P\d+de\d+)?{re.escape(ext)}", re.IGNORECASE)
+    try:
+        nombres = os.listdir(carpeta)
+    except OSError:
+        return []
+    return sorted(n for n in nombres if patron.fullmatch(n)
+                  and not any(_misma_ruta(os.path.join(carpeta, n), r) for r in propias))
+
+
 # --- Main entry point ---
 def generar_poliza_batch(
     rutas_layout,
@@ -961,16 +1153,11 @@ def generar_poliza_batch(
     mes=None,
     referencia=None,
 ):
-    """Fill ONE 'Póliza Carga Batch Creaciones' from the layouts ALREADY processed by generar_poliza_sap(): one file
-    per channel (REGIONALES, PROXIMITY, NACIONALES, ECOMM, HD), in that order. A channel not given is warned, a
-    channel given twice is an error. Rows with RESERVA ($) = 0, blank or '-' are left out. Layouts and template are
-    never modified; ruta_salida=None -> the first layout's folder ('Output').
-    mes: closing month key ('M10-26', None = current month) -> Posting/Document Date and Period.
-    referencia: 'Reference' value; None = the user number from the profile folder (C:\\Users\\<number>).
-    Returns: ruta, origenes, hojas_origen, canales, canales_faltantes, hoja, filas_leidas, filas_origen (rows that went
-    up), filas_totales, omitidas, bloque_debito, bloque_credito, total_debito, total_credito, total_layout, naranjas,
-    cuentas_credito, columnas, cifras_control, advertencias. Raises FileNotFoundError/ValueError (fixable),
-    RuntimeError (Excel/clipboard/read-back failures), PermissionError (destination open)."""
+    """Fill the 'Póliza Carga Batch Creaciones' from the layouts ALREADY processed by generar_poliza_sap(): one layout
+    per channel (a missing one is warned, a repeated one is an error), split above MAX_LINEAS_POR_POLIZA lines. Inputs are
+    never modified; ruta_salida=None -> the first layout's folder. mes='M10-26' (None = current) sets dates and Period;
+    referencia=None -> user number. Returns the run's totals plus 'polizas': one dict per file (numero, total, ruta,
+    filas, lineas, blocks, totals, cuentas_credito, cifras_control). All files are published or none."""
     def update_status(mensaje):
         if callback_status:
             callback_status(mensaje)
@@ -1008,20 +1195,11 @@ def generar_poliza_batch(
         else os.path.dirname(os.path.abspath(rutas_layout[0]))
     os.makedirs(carpeta, exist_ok=True)
 
-    ruta_final = os.path.join(carpeta, _nombre_salida(ruta_plantilla))
-    if _misma_ruta(ruta_final, ruta_plantilla) or any(_misma_ruta(ruta_final, r) for r in rutas_layout):
-        # Never overwrite one of the inputs.
-        raise ValueError(f"El archivo de salida coincidiría con un archivo de entrada:\n{ruta_final}")
+    sello = datetime.today().strftime("%Y%m%d")   # one stamp for every file of this run
 
-    # Built under a temporary name; renamed to the final one only after success.
-    ruta_tmp = os.path.join(carpeta, f"_tmp{os.getpid()}_{os.path.basename(ruta_final)}")
-
-    update_status("📑 Copiando la plantilla (la original no se toca)...")
-    shutil.copy2(ruta_plantilla, ruta_tmp)
-
-    resumen = None
+    temporales = []
     try:
-        app = wb_destino = pythoncom = None
+        app = pythoncom = None
         abiertos = []
         try:
             update_status("📂 Abriendo Excel...")
@@ -1033,9 +1211,6 @@ def generar_poliza_batch(
                 update_status(f"📂 Leyendo '{os.path.basename(ruta)}'...")
                 layouts.append(_leer_layout(app, ruta, abiertos))
             layouts, faltantes = _ordenar_layouts(layouts)
-
-            wb_destino = _abrir_libro(app, ruta_tmp, solo_lectura=False)
-            ws_destino = _hoja_plantilla(wb_destino)
 
             secciones = [s for lay in layouts for s in lay["secciones"]]
             avisos_layout = [a for lay in layouts for a in lay["avisos"]]
@@ -1084,109 +1259,109 @@ def generar_poliza_batch(
                             + _advertencias_origen(datos) + _avisos_referencia(referencia))
             update_status(f"✂️  {n:,} renglón(es) van a la póliza; {omitidas_cuenta['total']:,} se dejan fuera (sin importe).")
 
-            # --- Locate the template columns -----------------------------
-            fila_encabezado, columnas = _localizar_destino(ws_destino)
-            bloques = _bloques(fila_encabezado, n)
-            if bloques["credito"][1] > int(ws_destino.Rows.Count):
-                raise ValueError(
-                    f"{n:,} renglones x 2 bloques no caben en la hoja de la plantilla."
+            # --- How many files? -----------------------------------------
+            mascaras = _partir(conservar, MAX_LINEAS_POR_POLIZA // 2)
+            total = len(mascaras)
+            finales = [os.path.join(carpeta, _nombre_salida(ruta_plantilla, sello, k, total))
+                       for k in range(1, total + 1)]
+            entradas = [ruta_plantilla] + rutas_layout
+            for ruta_final in finales:
+                if any(_misma_ruta(ruta_final, r) for r in entradas):
+                    # Never overwrite one of the inputs.
+                    raise ValueError(f"El archivo de salida coincidiría con un archivo de entrada:\n{ruta_final}")
+            if total > 1:
+                update_status(f"✂️  {2 * n:,} líneas superan las {MAX_LINEAS_POR_POLIZA:,}: salen {total} pólizas.")
+
+            # --- Build every file under a temporary name -----------------
+            partes, polizas, avisos_partes = [], [], {}
+            for numero, (mascara, ruta_final) in enumerate(zip(mascaras, finales), start=1):
+                prefijo = f"Póliza {numero} de {total}: " if total > 1 else ""
+                ruta_tmp = os.path.join(carpeta, f"_tmp{os.getpid()}_{os.path.basename(ruta_final)}")
+                temporales.append(ruta_tmp)
+                update_status(f"📑 {prefijo}copiando la plantilla (la original no se toca)...")
+                shutil.copy2(ruta_plantilla, ruta_tmp)
+
+                parte = _filtrar(todos, mascara)
+                avisos_parte = []
+                poliza = _llenar_poliza(
+                    app, ruta_tmp, secciones, _plan_pegado(secciones, posiciones, mascara), parte, campos,
+                    avisos_parte, lambda m, p=prefijo: update_status(p + m),
                 )
+                for aviso in dict.fromkeys(avisos_parte):
+                    avisos_partes.setdefault(aviso, []).append(numero)
+                partes.append(parte)
+                polizas.append({"numero": numero, "total": total, "ruta": ruta_final, **poliza})
 
-            if LIMPIAR_ANTES:
-                _limpiar_destino(ws_destino, fila_encabezado, columnas)
-
-            # --- Paste ---------------------------------------------------
-            update_status("✍️  Pegando valores en la plantilla (Débito y Crédito)...")
-            plan = _plan_pegado(secciones, posiciones, conservar)
-            _pegar_todo(app, ws_destino, columnas, bloques, plan)
-
-            # --- Orange fields + credit GL Account -------------------------
-            update_status("🟧 Llenando campos fijos y cuentas del bloque de crédito...")
-            desde, hasta = bloques["debito"][0], bloques["credito"][1]
-            avisos_formato = []
-            _rellenar_naranjas(ws_destino, columnas, desde, hasta, campos, avisos_formato)
-            cuentas_credito = _completar_cuentas(ws_destino, columnas, desde, hasta, avisos_formato)
-
-            # --- Read back and compare ------------------------------------
-            update_status("🧮 Verificando lo escrito contra los Layouts...")
-            diferencias, sumas, total_origen = _verificar(
-                ws_destino, columnas, bloques, datos, n
-            )
-            diferencias += _verificar_naranjas(ws_destino, columnas, desde, hasta, campos)
+            advertencias += _avisos_por_poliza(avisos_partes, total)
+            diferencias =_verificar_particion(datos, partes, polizas)
             if diferencias:
                 raise RuntimeError(
-                    "La verificación posterior al pegado encontró diferencias, así que "
-                    "NO se generó la Póliza Carga Batch:\n\n"
+                    "El reparto en varias pólizas no cuadra, así que NO se generó ninguna:\n\n"
                     + "\n".join(f"     • {d}" for d in diferencias)
                 )
 
-            # --- Control sheet (never blocks the policy) -------------------
-            update_status(f"📊 Armando '{HOJA_CIFRAS}' (dos tablas dinámicas)...")
-            cuentas_por_fila = [_cuenta_contrapartida(v) for v in datos[CLAVE_CONCEPTO]["valores"]]
-            cifras, avisos_cifras = _crear_cifras_control(
-                wb_destino, ws_destino, columnas, fila_encabezado, bloques, datos, cuentas_por_fila,
-                {"debito": sumas.get(DEST_DEBITO, 0.0), "credito": sumas.get(DEST_CREDITO, 0.0)},
-            )
-            advertencias = advertencias + avisos_formato + avisos_cifras
-
-            update_status("💾 Guardando...")
-            wb_destino.Save()
-
-            resumen = {
-                "ruta":              ruta_final,
-                "origenes":          [{"ruta": lay["ruta"], "canal": lay["canal"],
-                                       "hojas": [s["nombre"] for s in lay["secciones"]]} for lay in layouts],
-                "hojas_origen":      [{"canal": s["canal"], "hoja": s["nombre"], "filas": s["filas"]}
-                                      for s in secciones],
-                "canales":           [lay["canal"] for lay in layouts],
-                "canales_faltantes": faltantes,
-                "hoja":              str(ws_destino.Name),
-                "filas_leidas":      leidas,
-                "filas_origen":      n,
-                "filas_totales":     2 * n,
-                "omitidas":          omitidas_cuenta,
-                "bloque_debito":     bloques["debito"],
-                "bloque_credito":    bloques["credito"],
-                "total_debito":      round(sumas.get(DEST_DEBITO, 0.0), 2),
-                "total_credito":     round(sumas.get(DEST_CREDITO, 0.0), 2),
-                "total_layout":      round(total_origen, 2),
-                "naranjas":          {destino: valor for destino, valor, _ in campos},
-                "cuentas_credito":   cuentas_credito,
-                "columnas":          [f"{_titulo(t['origen'])} → {t['destino']}"
-                                      for t in TRANSFERENCIAS],
-                "cifras_control":    cifras,
-                "advertencias":      advertencias,
-            }
-
         finally:
-            # Layouts first (read-only, nothing to save), then the template, then Excel.
+            # Layouts first (read-only, nothing to save), then Excel; each output is already closed.
             for wb in abiertos:
                 try:
                     wb.Close(SaveChanges=False)
                 except Exception:
                     pass
-            _cerrar_excel(app, wb_destino, pythoncom)
+            _cerrar_excel(app, None, pythoncom)
 
-        # Excel is gone; retry the rename while EXCEL.EXE releases the temp file.
-        update_status("📦 Dejando el archivo final...")
-        for intento in range(INTENTOS):
-            try:
-                os.replace(ruta_tmp, ruta_final)
-                break
-            except PermissionError:
-                if intento == INTENTOS - 1:
-                    raise
-                time.sleep(ESPERA_SEG * (intento + 1))
+        # Excel is gone: rename the temp files, all together.
+        update_status("📦 Dejando los archivos finales..." if total > 1 else "📦 Dejando el archivo final...")
+        advertencias += _publicar(list(zip(temporales, finales)))
 
     finally:
         # Whatever happened, no temp file stays behind.
-        if os.path.exists(ruta_tmp):
-            try:
-                os.remove(ruta_tmp)
-            except OSError:
-                pass
+        for ruta_tmp in temporales:
+            if os.path.exists(ruta_tmp):
+                try:
+                    os.remove(ruta_tmp)
+                except OSError:
+                    pass
 
-    return resumen
+    otras = _otras_del_dia(carpeta, ruta_plantilla, sello, finales + entradas)
+    if otras:
+        advertencias.append(
+            f"En la carpeta quedan archivos de una corrida anterior de HOY que esta no reemplazó: "
+            f"{', '.join(otras)}. No los subas junto con los nuevos (duplicarías renglones)."
+        )
+
+    cuentas_credito = {}
+    for poliza in polizas:
+        for cuenta, veces in poliza["cuentas_credito"].items():
+            cuentas_credito[cuenta] = cuentas_credito.get(cuenta, 0) + veces
+    total_debito = math.fsum(p["total_debito"] for p in polizas)
+    total_credito = math.fsum(p["total_credito"] for p in polizas)
+    for poliza in polizas:
+        poliza["total_debito"] = round(poliza["total_debito"], 2)
+        poliza["total_credito"] = round(poliza["total_credito"], 2)
+
+    return {
+        "polizas":           polizas,
+        "rutas":             finales,
+        "max_lineas":        MAX_LINEAS_POR_POLIZA,
+        "origenes":          [{"ruta": lay["ruta"], "canal": lay["canal"],
+                               "hojas": [s["nombre"] for s in lay["secciones"]]} for lay in layouts],
+        "hojas_origen":      [{"canal": s["canal"], "hoja": s["nombre"], "filas": s["filas"]}
+                              for s in secciones],
+        "canales":           [lay["canal"] for lay in layouts],
+        "canales_faltantes": faltantes,
+        "hoja":              polizas[0]["hoja"],
+        "filas_leidas":      leidas,
+        "filas_origen":      n,
+        "filas_totales":     2 * n,
+        "omitidas":          omitidas_cuenta,
+        "total_debito":      round(total_debito, 2),
+        "total_credito":     round(total_credito, 2),
+        "total_layout":      round(math.fsum(datos[CLAVE_MONTO]["valores"]), 2),
+        "naranjas":          {destino: valor for destino, valor, _ in campos},
+        "cuentas_credito":   cuentas_credito,
+        "columnas":          [f"{_titulo(t['origen'])} → {t['destino']}" for t in TRANSFERENCIAS],
+        "advertencias":      advertencias,
+    }
 
 
 # --- Standalone run: python Create_Poliza_Batch.py ---
@@ -1205,6 +1380,10 @@ if __name__ == "__main__":
                 print(f"  {clave:<16}:")
                 for v in valor:
                     print(f"      • {v}")
+            elif clave == "polizas":
+                print(f"  {clave:<16}:")
+                for v in valor:
+                    print(f"      • {v['numero']}/{v['total']}: {v['lineas']:,} líneas → {v['ruta']}")
             elif clave in ("naranjas", "cuentas_credito", "omitidas"):
                 print(f"  {clave:<16}:")
                 for k, v in valor.items():

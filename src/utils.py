@@ -4,7 +4,9 @@ win32com is imported inside abrir_excel(), so this file imports cleanly without 
 """
 
 import calendar
+import math
 import os
+import re
 import unicodedata
 from datetime import datetime
 
@@ -123,9 +125,13 @@ def error_de_excel(valor):
     return None
 
 
+# Zero-width/direction marks, BOM and soft hyphen: invisible and NOT removed by str.strip().
+INVISIBLES = re.compile("[\u00ad\u200b-\u200f\u2060\ufeff]")
+
+
 def es_vacio_excel(valor):
-    """True for a cell that holds nothing: None, or text made only of whitespace."""
-    return valor is None or (isinstance(valor, str) and not valor.strip())
+    """True for a cell that holds nothing visible: None, or text made only of whitespace/invisible characters."""
+    return valor is None or (isinstance(valor, str) and not INVISIBLES.sub("", valor).strip())
 
 
 # Dash-like characters an accounting format may leave in a cell that holds no amount.
@@ -140,11 +146,37 @@ def motivo_reserva_omitida(valor):
     if es_vacio_excel(valor):
         return "blanco"
     if isinstance(valor, str):
-        texto = valor.strip()
+        texto = INVISIBLES.sub("", valor).strip().removeprefix("$").strip()   # '$ -' is a dash too
         return "guion" if texto and all(c in GUIONES_EXCEL for c in texto) else None
     if isinstance(valor, (int, float)) and valor == 0:
         return "cero"
     return None
+
+
+# Digits with optional, well-formed thousands commas: '1,23' and '1.234,50' are refused, never guessed.
+_NUMERO = r"(?:[1-9][0-9]{0,2}(?:,[0-9]{3})+(?:\.[0-9]*)?|[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
+_IMPORTE = re.compile(rf"([+-])?\s*(\$)?\s*([+-])?\s*({_NUMERO})\s*([+-])?")
+_PARENTESIS = re.compile(r"(\$)?\s*\((.*)\)")
+
+
+def importe_de_texto(texto):
+    """Amount typed as TEXT ('$1,234.50', '(500)' = -500, '500-') -> float, or None when it is not clearly one."""
+    limpio = INVISIBLES.sub("", texto).strip()
+    parentesis = _PARENTESIS.fullmatch(limpio)
+    if parentesis:
+        limpio = parentesis.group(2).strip()
+    partes = _IMPORTE.fullmatch(limpio)
+    if not partes:
+        return None
+    antes, moneda, medio, numero, despues = partes.groups()
+    signos = [s for s in (antes, medio, despues) if s]
+    # At most one sign or one pair of parentheses, and one '$'.
+    if len(signos) + bool(parentesis) > 1 or (moneda and parentesis and parentesis.group(1)):
+        return None
+    valor = float(numero.replace(",", ""))
+    if not math.isfinite(valor):
+        return None
+    return -valor if parentesis or signos == ["-"] else valor
 
 
 def abrir_excel():

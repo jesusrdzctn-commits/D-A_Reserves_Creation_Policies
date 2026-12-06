@@ -2,3 +2,7 @@ Data/
 src/__pycache__/
 src/config.json
 Script (raw)/
+src/build/
+src/dist/
+src/RDA_Polizas_DA.spec
+src/CLAUDE.md

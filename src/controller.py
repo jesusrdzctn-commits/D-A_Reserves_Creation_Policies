@@ -2,7 +2,7 @@
 summarise in a popup, always re-enable the buttons in a `finally`).
 Actions: execute_traspaso (step 1), execute_consolidacion (2), execute_poliza_sap (3: 'PÓLIZA SAP' of every template + ONE batch),
 execute_subida_sap (4: opens the upload in SAP, no F8 yet). The processes share no state, except that step 3
-hands the batch file it produced to step 4 through the GUI.
+hands the batch file(s) it produced to step 4 through the GUI.
 """
 
 import os
@@ -11,7 +11,7 @@ from tkinter import filedialog, messagebox
 
 from Comparativos import HOJA_COMPARATIVO_AGRUPADOR, HOJA_COMPARATIVO_BU
 from Consolidacion import GRUPOS, HOJA_VARIACIONES, construir_variaciones, resolver_grupo
-from Create_Poliza_Batch import fecha_contable, generar_poliza_batch
+from Create_Poliza_Batch import MAX_LINEAS_POR_POLIZA, fecha_contable, generar_poliza_batch
 from Create_Poliza_SAP import NOMBRES_HOJAS_LAYOUT, generar_poliza_sap
 from Reservas_Manuales import previsualizar_pegado, traspasar_templates
 from send_emails import (
@@ -28,6 +28,8 @@ from utils import claves_mes_actual_y_anterior, etiqueta_mes_es
 
 # How many unmatched concepts to list inside the popup before trimming, so the message box never grows taller than the screen.
 MAX_NO_MAPEADOS_EN_POPUP = 8
+# Same idea for the files of a split 'Póliza Carga Batch'.
+MAX_POLIZAS_EN_POPUP = 6
 
 
 class ReservasController:
@@ -43,6 +45,8 @@ class ReservasController:
         self.gui.on_destinatarios  = self.execute_destinatarios
         # The last 'Variaciones' file built in THIS session (never restored from disk) and whether its e-mails went out.
         self._ultima_variaciones = None
+        # Files loaded into SAP in THIS session; kept across step 3 runs so a possible double upload is always warned.
+        self._archivos_cargados = set()
         # The step 1 checklist lights a channel from the template FILE NAME (alphabetical order).
         self.gui.configurar_canales(sorted(g["canal"] for g in GRUPOS), self._canal_por_nombre)
 
@@ -428,25 +432,33 @@ class ReservasController:
         if faltantes and all(c for _, c in pistas):
             falta = f"\n⚠️ Sin template de: {', '.join(faltantes)}. La póliza saldrá SIN esos canales.\n"
 
+        # A new run offers every row to step 4 again: say so when files already went into SAP.
+        aviso_cargadas = ""
+        if self._archivos_cargados:
+            aviso_cargadas = (f"\n⚠️ En esta sesión ya cargaste en SAP {len(self._archivos_cargados)} archivo(s): si "
+                              f"ejecutaste (F8) alguno de este mismo cierre, subir los nuevos duplicaría renglones.\n")
+
         confirm = messagebox.askyesno(
             "Confirmar póliza SAP",
-            f"¿Llenar 'PÓLIZA SAP' en los templates y armar UNA Póliza Carga Batch?\n\n"
+            f"¿Llenar 'PÓLIZA SAP' en los templates y armar la Póliza Carga Batch?\n\n"
             f"  📄 Templates ({len(templates)}):\n{lista}\n"
             f"  📑 Pestañas: {' + '.join(NOMBRES_HOJAS_LAYOUT)}\n"
             f"  🚫 Se dejan fuera los renglones con RESERVA ($) en 0, en blanco o en '-'\n"
             f"  📦 Plantilla: {os.path.basename(ruta_plantilla)}\n"
+            f"  ✂️ Si pasa de {MAX_LINEAS_POR_POLIZA:,} líneas se divide en varios archivos "
+            f"(cargo y abono con los mismos renglones)\n"
             f"  📊 Incluye la hoja 'Validación - Cifras Control' (2 tablas dinámicas)\n"
             f"  📅 Cierre   : {actual} ({etiqueta_mes_es(actual)})\n"
             f"     Posting Date {fecha_contable(mes)}, Period {int(actual[1:3])}\n"
-            f"{falta}\n"
+            f"{falta}{aviso_cargadas}\n"
             f"Se abrirá Excel en segundo plano y se trabajará sobre COPIAS\n"
             f"en la subcarpeta 'Output'. Los originales no se tocan."
         )
         if not confirm:
             return
 
-        # A new run replaces the batch file step 4 would upload: disarm it until this run succeeds.
-        self.gui.set_archivo_subida(None)
+        # A new run replaces the batch files step 4 would upload: disarm it until this run succeeds.
+        self.gui.set_archivos_subida(None)
         self.gui.marcar_paso("subida", "pendiente")
 
         self.gui.disable_buttons()
@@ -455,8 +467,8 @@ class ReservasController:
             ok, payload = self._ejecutar_poliza(templates, ruta_plantilla, mes)
             if ok and not payload["batch_error"]:
                 self.gui.marcar_paso("poliza", "listo")
-                # Step 4 uploads exactly the file this run produced.
-                self.gui.set_archivo_subida(payload["batch"]["ruta"])
+                # Step 4 uploads exactly the files this run produced, in order.
+                self.gui.set_archivos_subida(payload["batch"]["rutas"])
                 self.gui.set_status("✅ ¡Póliza SAP completada!")
                 messagebox.showinfo(
                     "Póliza SAP completada", self._texto_poliza(payload)
@@ -478,14 +490,58 @@ class ReservasController:
             self._finalizar()
 
     # --- PROCESO 3 — subida a SAP ---
+    @staticmethod
+    def _siguiente_poliza(total, cargadas):
+        """Position of the file step 4 should load now (None = do nothing). With several files it first asks about F8:
+        opening the transaction again throws away a screen that was not executed."""
+        if total == 1 or cargadas == 0:
+            return 0
+        siguiente = f"se carga la {cargadas + 1}" if cargadas < total else "ya no queda ninguna pendiente"
+        ejecutada = messagebox.askyesnocancel(
+            "¿Ya ejecutaste la anterior?",
+            f"¿Ya ejecutaste (F8) en SAP la póliza {cargadas} de {total}?\n\n"
+            f"  • Sí       : {siguiente}.\n"
+            f"  • No       : se vuelve a cargar la {cargadas}.\n"
+            f"  • Cancelar : no se hace nada.\n\n"
+            f"Al abrir otra vez la transacción se pierde lo que no hayas ejecutado.",
+            icon="warning", default="cancel",
+        )
+        if ejecutada is None:
+            return None
+        if not ejecutada:
+            return cargadas - 1
+        if cargadas < total:
+            return cargadas
+        reiniciar = messagebox.askyesno(
+            "Pólizas ya cargadas",
+            f"Ya cargaste las {total} pólizas.\n\n¿Empezar otra vez desde la 1? Si ya las ejecutaste, "
+            f"los renglones se duplicarían.",
+            icon="warning", default="no",
+        )
+        return 0 if reiniciar else None
+
     def execute_subida_sap(self):
         if not self.gui.validate_subida():
             return
 
-        ruta = self.gui.get_archivo_subida()
+        rutas, cargadas = self.gui.get_archivos_subida(), self.gui.get_indice_subida()
+        total = len(rutas)
+        posicion = self._siguiente_poliza(total, cargadas)
+        if posicion is None:
+            return
+        ruta = rutas[posicion]
+        if not self.gui.validate_subida(ruta):
+            return
+
+        parte = f"  🔢 Póliza   : {posicion + 1} de {total}\n" if total > 1 else ""
+        repetida = ""
+        if ruta in self._archivos_cargados:
+            repetida = ("⚠️ En esta sesión ya cargaste en SAP un archivo con este nombre: si lo ejecutaste (F8) "
+                        "con estos mismos renglones, subirlo otra vez los duplicaría.\n\n")
         confirm = messagebox.askyesno(
             "Confirmar subida a SAP",
             f"¿Cargar la Póliza Carga Batch en SAP?\n\n"
+            f"{repetida}{parte}"
             f"  📦 Archivo  : {os.path.basename(ruta)}\n"
             f"  🕒 Generado : {self._fecha_archivo(ruta)}\n"
             f"  📁 Carpeta  : {os.path.dirname(ruta)}\n"
@@ -504,17 +560,26 @@ class ReservasController:
                 ruta, callback_status=self.gui.set_status,
             ))
             if ok:
-                # Without F8 nothing is posted yet, so the step stays 'A medias' until a run really executes.
-                self.gui.marcar_paso("subida", "listo" if payload["ejecutado"] else "parcial")
+                # The queue only moves after a load that worked: a failed attempt must not forget what is in SAP.
+                self._archivos_cargados.add(ruta)
+                self.gui.set_indice_subida(posicion + 1)
+                # Without F8 nothing is posted yet, so the step stays 'A medias' until the last file really executes.
+                completo = payload["ejecutado"] and posicion + 1 == total
+                self.gui.marcar_paso("subida", "listo" if completo else "parcial")
+                cual = f" (póliza {posicion + 1} de {total})" if total > 1 else ""
                 self.gui.set_status(
-                    "✅ ¡Subida a SAP completada!" if payload["ejecutado"]
-                    else "⚠️ Preparación en SAP completada: falta ejecutar (F8)"
+                    f"✅ ¡Subida a SAP completada!{cual}" if payload["ejecutado"]
+                    else f"⚠️ Preparación en SAP completada{cual}: falta ejecutar (F8)"
                 )
-                messagebox.showinfo("Subida a SAP", self._texto_subida(payload))
+                messagebox.showinfo("Subida a SAP", self._texto_subida(payload, posicion + 1, total))
             else:
                 self.gui.marcar_paso("subida", "error")
                 self.gui.set_status("❌ Error preparando la subida a SAP")
-                messagebox.showerror("Error en la subida a SAP", payload)
+                messagebox.showerror(
+                    "Error en la subida a SAP",
+                    f"{payload}\n\n⚠️ Antes de reintentar: si llegaste a ejecutar (F8) este archivo en SAP, "
+                    f"no lo vuelvas a subir (duplicaría renglones).",
+                )
         finally:
             self._finalizar()
 
@@ -695,7 +760,7 @@ class ReservasController:
         for resumen_analisis in comparativos.get("analisis") or []:
             texto += (
                 f"\n     ➕ '{resumen_analisis['hoja']}': filas %, B/W, % VS YAGO e INDEX de "
-                f"{resumen_analisis['agrupadores']} agrupador(es) (agrupadas) y colores por Q"
+                f"{resumen_analisis['elementos']} valor(es) de '{resumen_analisis['campo']}' (agrupadas) y colores por Q"
             )
 
         for aviso in comparativos.get("advertencias") or []:
@@ -769,6 +834,20 @@ class ReservasController:
         )
 
     @staticmethod
+    def _texto_partes(polizas):
+        """One entry per file of a split policy (trimmed so the popup never grows taller than the screen)."""
+        lineas = []
+        for p in polizas[:MAX_POLIZAS_EN_POPUP]:
+            lineas.append(
+                f"  📄 {os.path.basename(p['ruta'])}\n"
+                f"       {p['lineas']:,} líneas ({p['filas']:,} cargo + {p['filas']:,} abono) · "
+                f"Debit {p['total_debito']:,.2f} · Credit {p['total_credito']:,.2f}"
+            )
+        if len(polizas) > MAX_POLIZAS_EN_POPUP:
+            lineas.append(f"  ...y {len(polizas) - MAX_POLIZAS_EN_POPUP} archivo(s) más en la misma carpeta.")
+        return "\n".join(lineas) + "\n  👉 En el paso 4 se cargan en SAP una por una."
+
+    @staticmethod
     def _texto_batch(payload):
         """'Póliza Carga Batch' half of the popup: produced (with its warnings) or not.
         Not producing it is no error dialog (the layouts are already saved) but must not be silent."""
@@ -783,8 +862,8 @@ class ReservasController:
         if not batch:
             return ""
 
-        d_ini, d_fin = batch["bloque_debito"]
-        c_ini, c_fin = batch["bloque_credito"]
+        polizas = batch["polizas"]
+        varias = len(polizas) > 1
         por_canal = {}
         for h in batch["hojas_origen"]:
             por_canal[h["canal"]] = por_canal.get(h["canal"], 0) + h["filas"]
@@ -793,23 +872,36 @@ class ReservasController:
         fuera = (f"{o['total']:,} sin importe fuera ({o['cero']:,} en 0, {o['blanco']:,} en blanco, "
                  f"{o['guion']:,} con '-', {o['redondeo']:,} por redondeo)")
 
+        if varias:
+            encabezado = (f"📦 Póliza Carga Batch generada en {len(polizas)} archivos (todos los canales, máximo "
+                          f"{batch['max_lineas']:,} líneas cada uno), en:\n{os.path.dirname(polizas[0]['ruta'])}")
+            bloques = ""
+        else:
+            encabezado = f"📦 Póliza Carga Batch generada (una sola, todos los canales):\n{polizas[0]['ruta']}"
+            d_ini, d_fin = polizas[0]["bloque_debito"]
+            c_ini, c_fin = polizas[0]["bloque_credito"]
+            bloques = (f"  • Bloque débito    : filas {d_ini}–{d_fin} ({batch['filas_origen']:,})\n"
+                       f"  • Bloque crédito   : filas {c_ini}–{c_fin} ({batch['filas_origen']:,})\n")
+
         texto = (
-            f"\n\n📦 Póliza Carga Batch generada (una sola, todos los canales):\n{batch['ruta']}\n\n"
+            f"\n\n{encabezado}\n\n"
             f"  • Pestaña          : {batch['hoja']}\n"
             f"  • Canales / filas  : {origen}\n"
             f"  • Renglones        : {batch['filas_leidas']:,} leídos → {batch['filas_origen']:,} en la póliza; {fuera}\n"
-            f"  • Bloque débito    : filas {d_ini}–{d_fin} ({batch['filas_origen']:,})\n"
-            f"  • Bloque crédito   : filas {c_ini}–{c_fin} ({batch['filas_origen']:,})\n"
+            f"{bloques}"
             f"  • Σ Debit Amount   : {batch['total_debito']:,.2f}\n"
             f"  • Σ Credit Amount  : {batch['total_credito']:,.2f}\n"
             f"{ReservasController._texto_naranjas(batch)}\n"
-            f"  ✅ Verificado: lo pegado y los campos fijos se leyeron de vuelta y coinciden."
         )
+        if varias:
+            texto += ReservasController._texto_partes(polizas) + "\n"
+        texto += "  ✅ Verificado: lo pegado y los campos fijos se leyeron de vuelta y coinciden."
 
-        cifras = batch.get("cifras_control")
-        if cifras:
+        con_cifras = [p["cifras_control"] for p in polizas if p["cifras_control"]]
+        if con_cifras:
+            donde = f" en {len(con_cifras)} de {len(polizas)} archivos" if varias else ""
             texto += (
-                f"\n  📊 '{cifras['hoja']}': {len(cifras['pivotes'])} tablas dinámicas, "
+                f"\n  📊 '{con_cifras[0]['hoja']}'{donde}: {len(con_cifras[0]['pivotes'])} tablas dinámicas, "
                 f"leídas de vuelta y cuadradas con la póliza."
             )
 
@@ -822,7 +914,7 @@ class ReservasController:
         return texto
 
     @staticmethod
-    def _texto_subida(resumen):
+    def _texto_subida(resumen, numero=1, total=1):
         """Popup text of the SAP upload: what was loaded and, while F8 is not sent, that nothing is posted yet."""
         texto = (
             f"La transacción {resumen['transaccion']} quedó abierta en SAP con el archivo cargado:\n"
@@ -837,4 +929,8 @@ class ReservasController:
                 "\n\n⚠️ Todavía NO se ejecutó (F8): revisa la pantalla en SAP y ejecútala tú. "
                 "Hasta entonces no se ha subido nada."
             )
+        if total > 1:
+            texto += f"\n\n🔢 Esta fue la póliza {numero} de {total}."
+            if numero < total:
+                texto += (f" Ejecútala (F8) y DESPUÉS vuelve a presionar 'Subir a SAP' para cargar la {numero + 1}.")
         return texto

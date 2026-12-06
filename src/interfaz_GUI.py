@@ -313,9 +313,10 @@ class ReservasGUI:
         self.templates = []
         self.carpeta_templates = (cfg.get("ultima_carpeta_templates") or "").strip()
 
-        # The 'Póliza Carga Batch' step 3 produced in THIS session, the file step 4 uploads. Deliberately
-        # NOT restored from config.json: last month's file must never sit armed and get uploaded by a click.
-        self.ruta_subida = ""
+        # The 'Póliza Carga Batch' file(s) step 3 produced in THIS session (step 4 uploads them one at a time) and how
+        # many are already loaded in SAP. NOT restored from config.json: last month's file must never sit armed.
+        self.rutas_subida = []
+        self.indice_subida = 0
 
         # Channel checklist: the controller says which channels to expect and how
         # to read one from a file name (the GUI knows nothing about the rules).
@@ -628,8 +629,8 @@ class ReservasGUI:
     def _build_tarjeta_poliza(self, parent):
         marco, interior = self._tarjeta(
             parent, "poliza",
-            "Llena 'PÓLIZA SAP' en los templates de la tarjeta 1 y arma UNA sola plantilla "
-            "'Póliza Carga Batch' con los cinco canales, el archivo que "
+            "Llena 'PÓLIZA SAP' en los templates de la tarjeta 1 y arma la 'Póliza Carga Batch' "
+            "con los cinco canales (si es muy grande, en varios archivos), lo que "
             "se sube a SAP, más la hoja de cifras control.",
         )
         # Captions above the fields: a third of the window is too narrow for an inline caption.
@@ -923,8 +924,18 @@ class ReservasGUI:
         self.archivo_trabajo_var.set(os.path.basename(ruta) if ruta else "(elige el archivo en el paso 1)")
 
     def _actualizar_archivo_subida(self):
+        """Step 4 label and button: which file comes next and, when there are several, its number."""
         ruta = self.get_archivo_subida()
-        self.archivo_subida_var.set(os.path.basename(ruta) if ruta else "(se llena al terminar el paso 3)")
+        total, indice = len(self.rutas_subida), self.indice_subida
+        texto = os.path.basename(ruta) if ruta else "(se llena al terminar el paso 3)"
+        boton = "🚀  Subir a SAP"
+        if total > 1 and indice < total:
+            texto = f"Sigue la póliza {indice + 1} de {total}:\n{texto}"
+            boton += f" ({indice + 1}/{total})"
+        elif total > 1:
+            texto = f"Ya se cargaron las {total} pólizas. Última:\n{texto}"
+        self.archivo_subida_var.set(texto)
+        self.subir_btn.poner_texto(boton)
 
     # ------------------------------------------------------------------
     # Handlers
@@ -1087,15 +1098,17 @@ class ReservasGUI:
         self._guardar_config()
         return True
 
-    def validate_subida(self):
-        ruta = self.get_archivo_subida()
-        if not ruta:
+    def validate_subida(self, ruta=None):
+        """Step 3 must have left a file; `ruta` (the one the controller picked) is also checked on disk."""
+        if not self.rutas_subida:
             messagebox.showerror(
                 "Falta la Póliza Carga Batch",
                 "Primero genera la póliza en el paso 3: el archivo que se sube a SAP es la "
                 "Póliza Carga Batch que ese paso deja lista.",
             )
             return False
+        if ruta is None:
+            return True
         return self._validar_ruta(ruta, "la Póliza Carga Batch", {".xlsx", ".xlsm"})
 
     # Kept so any older call site (or a quick test script) still works.
@@ -1112,12 +1125,27 @@ class ReservasGUI:
         return self.archivo_batch_var.get().strip()
 
     def get_archivo_subida(self):
-        """The 'Póliza Carga Batch' step 4 would upload ('' = step 3 has not produced one)."""
-        return self.ruta_subida
+        """The file step 4 shows as next (the last one once all are loaded; '' = step 3 has not produced any)."""
+        if not self.rutas_subida:
+            return ""
+        return self.rutas_subida[min(self.indice_subida, len(self.rutas_subida) - 1)]
 
-    def set_archivo_subida(self, ruta):
-        """Arm step 4 with the batch file step 3 just produced; None or '' disarms it."""
-        self.ruta_subida = os.path.normpath(ruta) if ruta else ""
+    def get_archivos_subida(self):
+        """Every 'Póliza Carga Batch' file of the last step 3 run, in upload order (a copy; [] = none)."""
+        return list(self.rutas_subida)
+
+    def set_archivos_subida(self, rutas):
+        """Arm step 4 with the files step 3 just produced, starting at the first; None or [] disarms it."""
+        self.rutas_subida = [os.path.normpath(r) for r in (rutas or [])]
+        self.indice_subida = 0
+        self._actualizar_archivo_subida()
+
+    def get_indice_subida(self):
+        """How many of those files are already loaded in SAP (= position of the next one)."""
+        return self.indice_subida
+
+    def set_indice_subida(self, indice):
+        self.indice_subida = max(0, min(int(indice), len(self.rutas_subida)))
         self._actualizar_archivo_subida()
 
     def set_archivo(self, ruta):

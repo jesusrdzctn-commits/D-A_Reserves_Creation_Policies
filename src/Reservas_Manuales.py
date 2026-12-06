@@ -28,16 +28,18 @@ from Consolidacion import (
     _canonico,
     _localizar_fila_encabezado,
     _normalizar,
-    _parse_importe,
     asignar_grupos,
     leer_base,
     resolver_grupo,
 )
 from utils import (
+    INVISIBLES as _INVISIBLES,
     MESES_ES,
     carpeta_output_desde_input,
     clave_mes,
     claves_mes_actual_y_anterior,
+    importe_de_texto,
+    motivo_reserva_omitida,
     norm_texto,
     parse_clave_mes,
 )
@@ -93,10 +95,6 @@ _MESES_TEXTO.update({"SEPT": 9, "JAN": 1, "APR": 4, "AUG": 8, "DEC": 12})
 
 
 # --- Cell-level helpers ---
-# Zero-width/direction marks, BOM and soft hyphen: invisible, NOT removed by str.strip(), and a cell of only these LOOKS empty.
-_INVISIBLES = re.compile("[\u00ad\u200b-\u200f\u2060\ufeff]")
-
-
 def _es_vacio(valor):
     """True for a cell with nothing visible: None, NaN, whitespace-only text or zero-width characters."""
     if valor is None:
@@ -108,7 +106,7 @@ def _es_vacio(valor):
 
 def _como_esta_vacio(valor):
     """How an empty cell is empty, for the messages: 'vacía' or 'solo espacios'."""
-    return "vacía" if valor is None or not isinstance(valor, str) else "solo espacios en blanco"
+    return "vacía" if valor is None or not isinstance(valor, str) else "solo espacios o caracteres invisibles"
 
 
 def _limpiar(valor):
@@ -171,34 +169,20 @@ def fecha_de(valor):
 
 
 def importe_de(valor):
-    """'RESERVA ($)' cell -> finite float; raises ValueError. Accepts ' 1,234.50 ', '$1,234.50', '(500.00)', '500.00-'.
-    Refuses blanks (reported by cell), a bare '-'/'+', Excel errors and non-numeric text."""
+    """'RESERVA ($)' cell -> finite float; raises ValueError. Text amounts follow utils.importe_de_texto().
+    Refuses blanks, dashes (the caller skips those rows first), Excel errors and non-numeric text."""
     if _es_vacio(valor):
         raise ValueError(f"está {_como_esta_vacio(valor)}")
-    if isinstance(valor, bool):
-        raise ValueError(f"'{valor}' no es un importe")
-
     if isinstance(valor, str):
-        texto = re.sub(r"\s+", "", _INVISIBLES.sub("", valor))
-        if texto.startswith("$"):
-            texto = texto[1:]
-        if texto == "-":
-            return 0.0   # accounting dash = zero
-        if texto in ("", "+"):
-            raise ValueError(
-                f"'{valor.strip()}' no es un importe (escribe 0 si de verdad es cero)"
-            )
-        mostrado = valor.strip()
-    else:
-        texto, mostrado = valor, valor
-
-    try:
-        numero = _parse_importe(texto)
-    except ValueError:
-        raise ValueError(f"'{mostrado}' no es un número")
-    if not math.isfinite(numero):
-        raise ValueError(f"'{mostrado}' no es un número finito")
-    return numero
+        numero = importe_de_texto(valor)
+        if numero is None:
+            raise ValueError(f"'{valor.strip()}' no es un número")
+        return numero
+    if isinstance(valor, bool) or not isinstance(valor, (int, float)):
+        raise ValueError(f"'{valor}' no es un importe")
+    if not math.isfinite(valor):
+        raise ValueError(f"'{valor}' no es un número finito")
+    return float(valor)
 
 
 def _problema_de_texto(valor):
@@ -380,7 +364,7 @@ def _leer_hoja(ws, etiqueta, fila_enc, columnas, canal, indice_grupo, grupos):
 
     filas, errores = [], []
     ocultas, meses_vistos, avisos_fecha = [], {}, []
-    reserva_vacia = []           # [(celda, 'vacía' | 'solo espacios en blanco')]
+    reserva_vacia = []           # [(celda, how it is empty, may be an uncalculated formula)]
 
     for n, valores in enumerate(
         ws.iter_rows(min_row=fila_enc + 1, max_col=ancho, values_only=True),
@@ -391,10 +375,13 @@ def _leer_hoja(ws, etiqueta, fila_enc, columnas, canal, indice_grupo, grupos):
             continue  # a really empty row
 
         # A row with no amount moves no money: skipped and reported by cell, whatever else it lacks.
-        if _es_vacio(leidos["RESERVA ($)"]):
+        reserva = leidos["RESERVA ($)"]
+        es_guion = motivo_reserva_omitida(reserva) == "guion"
+        if es_guion or _es_vacio(reserva):
             reserva_vacia.append(
                 (f"{ws.title}!{get_column_letter(col['RESERVA ($)'])}{n}",
-                 _como_esta_vacio(leidos["RESERVA ($)"]))
+                 "con guion" if es_guion else _como_esta_vacio(reserva),
+                 reserva is None or reserva == "")
             )
             continue
 
@@ -508,7 +495,7 @@ def _celdas_con_formula(ruta, celdas):
 
 def leer_template(ruta, clave_esperada, grupos=None):
     """Read and validate ONE template (all its tabs); raises ValueError with every problem found, not just the first.
-    A row whose RESERVA ($) is blank is SKIPPED and reported as a warning (an uncalculated formula is an error instead).
+    A row whose RESERVA ($) is blank, a dash or invisible characters is SKIPPED and reported as a warning (an uncalculated formula is an error instead).
     Returns {ruta, nombre, hoja, hojas, fila_encabezado, grupo, canal, fuente_canal, total, sin_importe, advertencias,
     filas: [{'fila', 'hoja', 'valores': {Base column: value}}]}; 'hojas' is [{'hoja', 'etiqueta', 'filas', 'total'}]."""
     grupos = grupos if grupos is not None else GRUPOS
@@ -568,16 +555,16 @@ def leer_template(ruta, clave_esperada, grupos=None):
 
         reserva_vacia = [c for h in leidas for c in h["reserva_vacia"]]
         # An uncalculated formula reads as blank: that is a file to fix, never a row "without amount".
-        con_formula = (
-            _celdas_con_formula(ruta, [celda for celda, _ in reserva_vacia]) if reserva_vacia else set()
-        )
+        # Only a cell that read as NOTHING can be uncalculated: a dash or an invisible character IS a result.
+        sin_valor = [celda for celda, _, nada in reserva_vacia if nada]
+        con_formula = _celdas_con_formula(ruta, sin_valor) if sin_valor else set()
         if con_formula:
             errores.insert(0,
                 f"RESERVA ($) trae una fórmula sin resultado guardado en {len(con_formula)} celda(s): "
-                f"{_detalle_celdas([(c, 'fórmula') for c, _ in reserva_vacia if c in con_formula])}. "
+                f"{_detalle_celdas([(c, 'fórmula') for c in sin_valor if c in con_formula])}. "
                 f"Abre el archivo en Excel y guárdalo para que se calcule."
             )
-        sin_importe = [(celda, como) for celda, como in reserva_vacia if celda not in con_formula]
+        sin_importe = [(celda, como) for celda, como, _ in reserva_vacia if celda not in con_formula]
         for h in leidas:
             if h["ocultas"]:
                 ocultas = h["ocultas"]
